@@ -15,7 +15,7 @@ pub const Ref = u32;
 
 const alignment = 8;
 
-pub const Kind = enum(u8) { string };
+pub const Kind = enum(u8) { string, array, object, slots };
 
 pub const Header = extern struct {
     size: u32,
@@ -23,6 +23,24 @@ pub const Header = extern struct {
     kind: Kind,
     marked: bool = false,
 };
+
+/// An array or object.
+pub const Collection = extern struct {
+    header: Header,
+    slots: Ref,
+};
+
+/// The values of an array or object.
+pub const Slots = extern struct {
+    header: Header,
+    len: u32,
+};
+
+/// A ref to no object.
+pub const none: Ref = std.math.maxInt(Ref);
+
+/// How many objects the collector can queue for scanning before it falls back to rescanning HEAP.
+const mark_max = 1024;
 
 pub const Heap = struct {
     bytes: *[size]u8,
@@ -33,6 +51,10 @@ pub const Heap = struct {
     interned: strings.Index,
     /// `top` location after the last collection.
     live: u32,
+    /// Marked objects whose children haven't been marked yet.
+    marks: [mark_max]Ref,
+    mark_count: usize,
+    mark_overflow: bool,
 
     pub fn init(self: *Heap, bytes: *[size]u8) void {
         self.bytes = bytes;
@@ -80,10 +102,23 @@ pub const Heap = struct {
     /// Frees every GC object that `roots` can't reach, slides the rest down to the bottom.
     /// Rewrites the refs in `roots` to point at the objects' new locations.
     pub fn collect(self: *Heap, roots: []const []Value) void {
+        self.mark_count = 0;
+        self.mark_overflow = false;
         for (roots) |values| {
             for (values) |*value| {
-                const ref = self.gcRef(value) orelse continue;
-                self.header(ref.*).marked = true;
+                if (value.ref()) |ref| self.mark(ref);
+            }
+        }
+        self.drainMarks();
+
+        // An object marked while `marks` was full won't have its children marked.
+        while (self.mark_overflow) {
+            self.mark_overflow = false;
+            var at: u32 = 0;
+            while (at < self.top) : (at += self.header(at).size) {
+                if (!self.header(at).marked) continue;
+                self.visitChildren(at, mark);
+                self.drainMarks();
             }
         }
 
@@ -99,9 +134,12 @@ pub const Heap = struct {
 
         for (roots) |values| {
             for (values) |*value| {
-                const ref = self.gcRef(value) orelse continue;
-                ref.* = self.header(ref.*).forward;
+                if (value.ref()) |ref| self.update(ref);
             }
+        }
+        at = 0;
+        while (at < self.top) : (at += self.header(at).size) {
+            if (self.header(at).marked) self.visitChildren(at, update);
         }
 
         at = 0;
@@ -126,9 +164,49 @@ pub const Heap = struct {
         return (self.top - self.live) * den > (self.permanent - self.live) * num;
     }
 
-    fn gcRef(self: *const Heap, value: *Value) ?*Ref {
-        const ref = value.ref() orelse return null;
-        return if (ref.* < self.top) ref else null;
+    /// Marks the GC object at `ref.*` and queues it to have its children marked.
+    fn mark(self: *Heap, ref: *Ref) void {
+        if (ref.* >= self.top) return;
+        const h = self.header(ref.*);
+        if (h.marked) return;
+
+        h.marked = true;
+        if (self.mark_count == mark_max) {
+            self.mark_overflow = true;
+            return;
+        }
+        self.marks[self.mark_count] = ref.*;
+        self.mark_count += 1;
+    }
+
+    fn drainMarks(self: *Heap) void {
+        while (self.mark_count > 0) {
+            self.mark_count -= 1;
+            self.visitChildren(self.marks[self.mark_count], mark);
+        }
+    }
+
+    /// Points `ref.*` at the place its GC object slides to.
+    fn update(self: *Heap, ref: *Ref) void {
+        if (ref.* < self.top) ref.* = self.header(ref.*).forward;
+    }
+
+    /// Calls `visit` on every ref the object at `at` holds.
+    fn visitChildren(self: *Heap, at: Ref, comptime visit: fn (*Heap, *Ref) void) void {
+        switch (self.header(at).kind) {
+            .string => {},
+            .array, .object => visit(self, &self.object(Collection, at).slots),
+            .slots => for (self.slotValues(at)) |*value| {
+                if (value.ref()) |ref| visit(self, ref);
+            },
+        }
+    }
+
+    /// Returns the values of the `Slots` object at `ref`.
+    pub fn slotValues(self: *const Heap, ref: Ref) []Value {
+        const len = self.object(Slots, ref).len;
+        const first: [*]Value = @ptrCast(@alignCast(&self.bytes[ref + @sizeOf(Slots)]));
+        return first[0..len];
     }
 
     pub fn header(self: *const Heap, ref: Ref) *Header {
@@ -219,6 +297,64 @@ test "filled counts only the objects made since the last collection" {
 
     _ = heap.alloc(.string, 8).?;
     try std.testing.expect(heap.filled(1, 2));
+}
+
+/// Allocates an array holding `items`.
+fn testArray(heap: *Heap, items: []const Value) Ref {
+    const slots = heap.alloc(.slots, @sizeOf(Slots) + @as(u32, @intCast(items.len)) * @sizeOf(Value)).?;
+    heap.object(Slots, slots).len = @intCast(items.len);
+    @memcpy(heap.slotValues(slots), items);
+
+    const array = heap.alloc(.array, @sizeOf(Collection)).?;
+    heap.object(Collection, array).slots = slots;
+    return array;
+}
+
+test "a collection keeps the objects an array holds" {
+    var bytes: [size]u8 align(alignment) = undefined;
+    var heap = testHeap(&bytes);
+    _ = heap.alloc(.string, 16).?;
+    const inner = testArray(&heap, &.{.{ .number = 7 }});
+    var roots = [_]Value{.{ .array = testArray(&heap, &.{ .{ .array = inner }, .nil }) }};
+    const used = size - heap.free() - 16;
+
+    heap.collect(&.{&roots});
+
+    try std.testing.expectEqual(used, size - heap.free());
+    const outer_values = heap.slotValues(heap.object(Collection, roots[0].array).slots);
+    try std.testing.expectEqual(2, outer_values.len);
+    const inner_values = heap.slotValues(heap.object(Collection, outer_values[0].array).slots);
+    try std.testing.expectEqual(7, inner_values[0].number);
+}
+
+test "a collection frees two arrays that only hold each other" {
+    var bytes: [size]u8 align(alignment) = undefined;
+    var heap = testHeap(&bytes);
+    const a = testArray(&heap, &.{.nil});
+    const b = testArray(&heap, &.{.{ .array = a }});
+    heap.slotValues(heap.object(Collection, a).slots)[0] = .{ .array = b };
+    var roots = [_]Value{.{ .array = a }};
+
+    heap.collect(&.{&roots});
+    const kept = size - heap.free();
+    heap.collect(&.{});
+
+    try std.testing.expect(kept > 0);
+    try std.testing.expectEqual(size, heap.free());
+}
+
+test "a collection marks every child of an array wider than its mark queue" {
+    var bytes: [size]u8 align(alignment) = undefined;
+    var heap = testHeap(&bytes);
+    var items: [mark_max * 2]Value = undefined;
+    for (&items) |*item| item.* = .{ .array = testArray(&heap, &.{}) };
+    _ = heap.alloc(.string, 16).?;
+    var roots = [_]Value{.{ .array = testArray(&heap, &items) }};
+    const used = size - heap.free() - 16;
+
+    heap.collect(&.{&roots});
+
+    try std.testing.expectEqual(used, size - heap.free());
 }
 
 test "permanent objects grow down from the top" {

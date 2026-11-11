@@ -8,7 +8,9 @@ pub const Value = union(enum) {
     nil,
     number: f64,
     string: heap_mod.Ref,
-    // TODO: array, object, function, error
+    array: heap_mod.Ref,
+    object: heap_mod.Ref,
+    // TODO: function, error
 
     pub fn typeName(self: Value) []const u8 {
         return switch (self) {
@@ -16,7 +18,9 @@ pub const Value = union(enum) {
             .nil => "nil",
             .number => "number",
             .string => "string",
-            // TODO: array, object, function, error
+            .array => "array",
+            .object => "object",
+            // TODO: function, error
         };
     }
 
@@ -28,14 +32,17 @@ pub const Value = union(enum) {
             .nil => true,
             .number => self.number == b.number,
             .string => strings.equal(heap, self.string, b.string),
-            // TODO: array, object, function, error
+            // TODO: deep equality once programs can make arrays and objects
+            .array => self.array == b.array,
+            .object => self.object == b.object,
+            // TODO: function, error
         };
     }
 
     /// Returns the ref inside this value if it points into HEAP, otherwise null.
     pub fn ref(self: *Value) ?*heap_mod.Ref {
         return switch (self.*) {
-            .string => |*r| r,
+            .string, .array, .object => |*r| r,
             else => null,
         };
     }
@@ -46,7 +53,10 @@ pub const Value = union(enum) {
             .nil => io.print(m, "nil"),
             .number => |n| io.printf(m, "{d}", .{n}),
             .string => |s| io.print(m, strings.bytes(heap, s)),
-            // TODO: array, object, function, error
+            // TODO: print contents once programs can make arrays and objects
+            .array => io.print(m, "<array>"),
+            .object => io.print(m, "<object>"),
+            // TODO: function, error
         }
     }
 };
