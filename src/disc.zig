@@ -49,7 +49,7 @@ pub const Header = struct {
     sections: [8]Entry,
 
     pub fn section(self: Header, disc: []const u8, s: Section) ?[]const u8 {
-        const entry = self.sections[@intFromEnum(s)];
+        const entry = self.sections[@backingInt(s)];
         if (entry.len == 0) return null;
 
         return disc[header_len + entry.offset ..][0..entry.len];

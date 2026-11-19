@@ -12,6 +12,7 @@ const globals = @import("globals.zig");
 const Heap = @import("heap.zig").Heap;
 const Ref = @import("heap.zig").Ref;
 const strings = @import("strings.zig");
+const arrays = @import("arrays.zig");
 const report_mod = @import("report.zig");
 const Reason = report_mod.Reason;
 const gc_stress = @import("build_options").gc_stress;
@@ -307,7 +308,7 @@ const VM = struct {
                 _ = debug.disassembleInstruction(self.machine, &self.machine.heap, self.chunk, self.ip);
             }
 
-            const op: OpCode = @enumFromInt(self.readByte());
+            const op: OpCode = @fromBackingInt(@intCast(self.readByte()));
             switch (op) {
                 .constant => self.push(self.readConstant()),
                 .nil => self.push(.nil),
@@ -319,7 +320,8 @@ const VM = struct {
                 .equal => {
                     const b = self.pop();
                     const a = self.pop();
-                    self.push(.{ .boolean = a.equals(b, &self.machine.heap) });
+                    const equal = a.equals(b, &self.machine.heap) catch return self.tooDeep();
+                    self.push(.{ .boolean = equal });
                 },
                 .greater, .less => {
                     const b = self.pop();
@@ -433,14 +435,48 @@ const VM = struct {
                 .in => {
                     const haystack = self.pop();
                     const needle = self.pop();
-
-                    // TODO: arrays and objects
-                    if (needle != .string or haystack != .string) {
-                        return self.runtimeError(.type, "'in' expected two strings, got {s} and {s}", .{ needle.typeName(), haystack.typeName() });
-                    }
-
                     const heap = &self.machine.heap;
-                    self.push(.{ .boolean = std.mem.indexOf(u8, strings.bytes(heap, haystack.string), strings.bytes(heap, needle.string)) != null });
+
+                    const found = switch (haystack) {
+                        .string => |s| found: {
+                            if (needle != .string) {
+                                return self.runtimeError(.type, "'in' expected two strings, got {s} and {s}", .{ needle.typeName(), haystack.typeName() });
+                            }
+                            break :found std.mem.indexOf(u8, strings.bytes(heap, s), strings.bytes(heap, needle.string)) != null;
+                        },
+                        .array => |a| arrays.contains(heap, a, needle) catch return self.tooDeep(),
+                        // TODO: objects
+                        else => return self.runtimeError(.type, "'in' expected array, object, or string, got {s}", .{haystack.typeName()}),
+                    };
+                    self.push(.{ .boolean = found });
+                },
+                .array => {
+                    const n = self.readByte();
+                    if (!self.reserve(arrays.bytes(n))) return self.runtimeError(.oom, "out of memory", .{});
+
+                    const ref = arrays.alloc(&self.machine.heap, n).?;
+                    @memcpy(arrays.items(&self.machine.heap, ref), self.stack[self.sp - n .. self.sp]);
+                    self.sp -= n;
+                    self.push(.{ .array = ref });
+                },
+                .get_index => {
+                    const key = self.pop();
+                    const target = self.pop();
+
+                    switch (target) {
+                        .array => |a| {
+                            if (key != .number) {
+                                return self.runtimeError(.type, "array index expected number, got {s}", .{key.typeName()});
+                            }
+                            const item = arrays.get(&self.machine.heap, a, key.number) catch |e| return switch (e) {
+                                error.Zero => self.runtimeError(.index, "arrays are 1-based, index 0 is invalid", .{}),
+                                error.Fractional => self.runtimeError(.index, "array index expected whole number, got {d}", .{key.number}),
+                            };
+                            self.push(item);
+                        },
+                        // TODO: objects
+                        else => return self.runtimeError(.type, "index expected array or object, got {s}", .{target.typeName()}),
+                    }
                 },
                 .bnot => {
                     const v = self.pop();
@@ -554,6 +590,17 @@ const VM = struct {
             self.collectGarbage();
             return strings.alloc(heap, len);
         };
+    }
+
+    /// Make sure `n` bytes are free, collecting garbage if they aren't.
+    fn reserve(self: *VM, n: u32) bool {
+        const heap = &self.machine.heap;
+        if (gc_stress or heap.free() < n) self.collectGarbage();
+        return heap.free() >= n;
+    }
+
+    fn tooDeep(self: *VM) bool {
+        return self.runtimeError(.stack_overflow, "value too deeply nested or cyclic", .{});
     }
 
     fn collectGarbage(self: *VM) void {
@@ -906,6 +953,152 @@ test "string equality" {
     try expectOutput("\"a\" + \"b\" == \"a\" + \"bc\"", "false");
     try expectOutput("\"a\" == 1", "false");
     try expectOutput("\"\" == nil", "false");
+}
+
+fn nestArrays(buf: []u8, wraps: usize, tail: []const u8) ![]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    try w.print("a : []\nb : []\ni : 0\nwhile i < {d}\n  a = [a]\n  b = [b]\n  i = i + 1\nend\n", .{wraps});
+    try w.writeAll(tail);
+
+    return w.buffered();
+}
+
+test "array literals" {
+    try expectOutput("[]", "[]");
+    try expectOutput("[1, 2, 3]", "[1, 2, 3]");
+    try expectOutput("[1, [2, 3], []]", "[1, [2, 3], []]");
+    try expectOutput("[1, 2,]", "[1, 2]");
+    try expectOutput("[1, nil, 3]", "[1, nil, 3]");
+    try expectOutput("[true, 0.5, 1 + 1]", "[true, 0.5, 2]");
+    try expectFailure("[1, 2", .compile, "at end: expected ']' after array elements");
+    try expectFailure("[,]", .compile, "at ',': expected expression");
+}
+
+test "an array literal holds up to 255 elements" {
+    var buf: [1024]u8 = undefined;
+
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.writeAll("[");
+    for (0..255) |_| try w.writeAll("1, ");
+    try w.writeAll("2][255]");
+    try expectFailure(w.buffered(), .compile, "at ']': too many elements in one array literal");
+
+    w = .fixed(&buf);
+    try w.writeAll("[");
+    for (0..254) |_| try w.writeAll("1, ");
+    try w.writeAll("2][255]");
+    try expectOutput(w.buffered(), "2");
+}
+
+test "strings inside arrays print quoted and escaped" {
+    try expectOutput("[\"a\", \"b\" + \"c\"]", "[\"a\", \"bc\"]");
+    try expectOutput("[\"say \\\"hi\\\"\", \"a\\\\b\", \"a\\nb\", \"a\\tb\"]", "[\"say \\\"hi\\\"\", \"a\\\\b\", \"a\\nb\", \"a\tb\"]");
+}
+
+test "array index reads" {
+    try expectOutput("[10, 20, 30][1]", "10");
+    try expectOutput("[10, 20, 30][3]", "30");
+    try expectOutput("[10, 20, 30][4]", "nil");
+    try expectOutput("[10, 20, 30][-1]", "30");
+    try expectOutput("[10, 20, 30][-3]", "10");
+    try expectOutput("[10, 20, 30][-4]", "nil");
+    try expectOutput("[10, 20, 30][100000000000000000000]", "nil");
+    try expectOutput("[][1]", "nil");
+    try expectOutput("[1, nil, 3][2]", "nil");
+    try expectOutput("a : [[1, 2], [3]]\na[1][2]", "2");
+    try expectOutput("i : 1\n[10, 20][i + 1]", "20");
+    try expectOutput("-[5][1]", "-5");
+}
+
+test "bad array indices panic" {
+    try expectFailure("[1][0]", .index, "arrays are 1-based, index 0 is invalid");
+    try expectFailure("[1][-0]", .index, "arrays are 1-based, index 0 is invalid");
+    try expectFailure("[1][1.5]", .index, "array index expected whole number, got 1.5");
+    try expectFailure("[1][0 / 0]", .index, "array index expected whole number, got nan");
+    try expectFailure("[1][\"a\"]", .type, "array index expected number, got string");
+    try expectFailure("[1][nil]", .type, "array index expected number, got nil");
+    try expectFailure("5[1]", .type, "index expected array or object, got number");
+    try expectFailure("nil[1]", .type, "index expected array or object, got nil");
+    try expectFailure("\"abc\"[1]", .type, "index expected array or object, got string");
+    try expectFailure("[1][1", .compile, "at end: expected ']' after index");
+}
+
+test "array equality is deep" {
+    try expectOutput("[] == []", "true");
+    try expectOutput("[1, 2] == [1, 2]", "true");
+    try expectOutput("[1, 2] == [2, 1]", "false");
+    try expectOutput("[1] == [1, 2]", "false");
+    try expectOutput("[1, nil] != [1, nil]", "false");
+    try expectOutput("[[1, \"ab\"]] == [[1, \"a\" + \"b\"]]", "true");
+    try expectOutput("[[1]] == [[2]]", "false");
+    try expectOutput("[1] == 1", "false");
+    try expectOutput("[-0] == [0]", "true");
+    try expectOutput("[0 / 0] == [0 / 0]", "false");
+    try expectOutput("a : [0 / 0]\na == a", "true");
+}
+
+test "array equality goes 64 arrays deep" {
+    var buf: [256]u8 = undefined;
+
+    try expectOutput(try nestArrays(&buf, 63, "a == b"), "true");
+    try expectFailure(try nestArrays(&buf, 64, "a == b"), .stack_overflow, "value too deeply nested or cyclic");
+    try expectFailure(try nestArrays(&buf, 64, "[a] in [[b]]"), .stack_overflow, "value too deeply nested or cyclic");
+    try expectOutput(try nestArrays(&buf, 64, "a == a"), "true");
+}
+
+test "array printing goes 64 arrays deep" {
+    var buf: [256]u8 = undefined;
+    var expected: [133]u8 = undefined;
+
+    @memset(expected[0..64], '[');
+    @memset(expected[64..128], ']');
+    try expectOutput(try nestArrays(&buf, 63, "a"), expected[0..128]);
+
+    @memset(expected[0..64], '[');
+    expected[64..69].* = "[...]".*;
+    @memset(expected[69..133], ']');
+    try expectOutput(try nestArrays(&buf, 64, "a"), &expected);
+}
+
+test "array 'in' operator" {
+    try expectOutput("2 in [1, 2, 3]", "true");
+    try expectOutput("4 in [1, 2, 3]", "false");
+    try expectOutput("4 not in [1, 2, 3]", "true");
+    try expectOutput("1 in []", "false");
+    try expectOutput("nil in [1, nil]", "true");
+    try expectOutput("\"ab\" in [\"a\" + \"b\"]", "true");
+    try expectOutput("[1] in [[2], [1]]", "true");
+    try expectFailure("1 in 5", .type, "'in' expected array, object, or string, got number");
+}
+
+test "arrays and what they hold survive a collection" {
+    try expectOutput(
+        \\keep : ["a" + "b", [1, "c" + "d"]]
+        \\i : 0
+        \\while i < 10000
+        \\  junk : [i, "e" + "f", [i]]
+        \\  i = i + 1
+        \\end
+        \\keep
+    , "[\"ab\", [1, \"cd\"]]");
+}
+
+test "an array literal collects garbage when the heap is full" {
+    // Padding takes up permanent space, so after the last doubling there's room for `s` but not
+    // for the array. The array only fits once the previous `s` is collected.
+    var source: [40 * 1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&source);
+    try w.writeAll("pad : \"");
+    for (0..32 * 1024 - 300) |_| try w.writeByte('x');
+    try w.writeAll("\"\ns : \"ab\"\n");
+    for (0..15) |_| try w.writeAll("s = s + s\n");
+    try w.writeAll("[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]");
+
+    try expectOutput(w.buffered(), "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]");
+}
+
+test "arrays that stay reachable fill the heap" {
+    try expectFailure("a : []\nwhile true\n  a = [a, a]\nend", .oom, "out of memory");
 }
 
 test "string 'in' operator" {

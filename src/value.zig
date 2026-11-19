@@ -2,6 +2,10 @@ const std = @import("std");
 const io = @import("io.zig");
 const heap_mod = @import("heap.zig");
 const strings = @import("strings.zig");
+const arrays = @import("arrays.zig");
+
+/// How many arrays and objects deep `equals` and `print` go.
+pub const depth_max = 64;
 
 pub const Value = union(enum) {
     boolean: bool,
@@ -24,7 +28,13 @@ pub const Value = union(enum) {
         };
     }
 
-    pub fn equals(self: Value, b: Value, heap: *const heap_mod.Heap) bool {
+    /// Returns whether `self` and `b` have the same contents.
+    /// Fails if it has to look more than `depth_max` arrays deep.
+    pub fn equals(self: Value, b: Value, heap: *const heap_mod.Heap) error{TooDeep}!bool {
+        return self.equalsAt(b, heap, 0);
+    }
+
+    fn equalsAt(self: Value, b: Value, heap: *const heap_mod.Heap, depth: u32) error{TooDeep}!bool {
         if (std.meta.activeTag(self) != std.meta.activeTag(b)) return false;
 
         return switch (self) {
@@ -32,8 +42,20 @@ pub const Value = union(enum) {
             .nil => true,
             .number => self.number == b.number,
             .string => strings.equal(heap, self.string, b.string),
-            // TODO: deep equality once programs can make arrays and objects
-            .array => self.array == b.array,
+            .array => {
+                if (self.array == b.array) return true;
+
+                const xs = arrays.items(heap, self.array);
+                const ys = arrays.items(heap, b.array);
+                if (xs.len != ys.len) return false;
+                if (depth == depth_max) return error.TooDeep;
+
+                for (xs, ys) |x, y| {
+                    if (!try x.equalsAt(y, heap, depth + 1)) return false;
+                }
+                return true;
+            },
+            // TODO: deep equality once programs can make objects
             .object => self.object == b.object,
             // TODO: function, error
         };
@@ -53,10 +75,63 @@ pub const Value = union(enum) {
             .nil => io.print(m, "nil"),
             .number => |n| io.printf(m, "{d}", .{n}),
             .string => |s| io.print(m, strings.bytes(heap, s)),
-            // TODO: print contents once programs can make arrays and objects
-            .array => io.print(m, "<array>"),
-            .object => io.print(m, "<object>"),
+            .array, .object => {
+                var path: Path = .{};
+                self.printInside(m, heap, &path);
+            },
             // TODO: function, error
         }
     }
+
+    /// Prints this value as it would be written in source, inside the arrays and objects in `path`.
+    fn printInside(self: Value, m: io.Handle, heap: *const heap_mod.Heap, path: *Path) void {
+        switch (self) {
+            .string => |s| printQuoted(m, strings.bytes(heap, s)),
+            .array => |a| {
+                if (path.len == depth_max or path.contains(a)) return io.print(m, "[...]");
+                path.refs[path.len] = a;
+                path.len += 1;
+                defer path.len -= 1;
+
+                io.print(m, "[");
+                for (arrays.items(heap, a), 0..) |item, i| {
+                    if (i > 0) io.print(m, ", ");
+                    item.printInside(m, heap, path);
+                }
+                io.print(m, "]");
+            },
+            // TODO: print contents once programs can make objects
+            .object => io.print(m, "<object>"),
+            else => self.print(m, heap),
+        }
+    }
 };
+
+/// The arrays and objects that `printInside` is inside, outermost first.
+const Path = struct {
+    refs: [depth_max]heap_mod.Ref = undefined,
+    len: usize = 0,
+
+    fn contains(self: *const Path, ref: heap_mod.Ref) bool {
+        return std.mem.indexOfScalar(heap_mod.Ref, self.refs[0..self.len], ref) != null;
+    }
+};
+
+/// Prints `text` in double quotes, escaping `"`, `\`, and newlines.
+fn printQuoted(m: io.Handle, text: []const u8) void {
+    io.print(m, "\"");
+    var start: usize = 0;
+    for (text, 0..) |c, i| {
+        const escaped = switch (c) {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\n' => "\\n",
+            else => continue,
+        };
+        io.print(m, text[start..i]);
+        io.print(m, escaped);
+        start = i + 1;
+    }
+    io.print(m, text[start..]);
+    io.print(m, "\"");
+}

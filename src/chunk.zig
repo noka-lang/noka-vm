@@ -31,6 +31,9 @@ pub const OpCode = enum(u8) {
     bxor,
     shift_left,
     shift_right,
+    // arrays and objects
+    array,
+    get_index,
     // TODO: label
     jump,
     jump_if_false,
@@ -73,7 +76,7 @@ pub const Chunk = struct {
     }
 
     pub fn writeOp(self: *Chunk, op: OpCode) void {
-        self.writeByte(@intFromEnum(op));
+        self.writeByte(@backingInt(op));
     }
 
     /// Add a constant and return its index, reusing an existing slot when an identical value is

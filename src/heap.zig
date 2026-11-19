@@ -15,6 +15,11 @@ pub const Ref = u32;
 
 const alignment = 8;
 
+/// Returns how many bytes an object of `n` bytes takes up in HEAP.
+pub fn aligned(n: u32) u32 {
+    return std.mem.alignForward(u32, n, alignment);
+}
+
 pub const Kind = enum(u8) { string, array, object, slots };
 
 pub const Header = extern struct {
@@ -75,7 +80,7 @@ pub const Heap = struct {
 
     /// Allocates a GC object of `n` bytes, or returns null if it doesn't fit.
     pub fn alloc(self: *Heap, kind: Kind, n: u32) ?Ref {
-        const total = std.mem.alignForward(u32, n, alignment);
+        const total = aligned(n);
         if (total > self.free()) return null;
 
         const ref = self.top;
@@ -86,7 +91,7 @@ pub const Heap = struct {
 
     /// Allocates a permanent object of `n` bytes, or returns null if it doesn't fit.
     pub fn allocPermanent(self: *Heap, kind: Kind, n: u32) ?Ref {
-        const total = std.mem.alignForward(u32, n, alignment);
+        const total = aligned(n);
         if (total > self.free()) return null;
 
         self.permanent -= total;

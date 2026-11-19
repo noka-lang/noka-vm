@@ -20,9 +20,10 @@ pub fn disassembleInstruction(m: io.Handle, heap: *const Heap, chunk: *const Chu
     io.printf(m, "{d:0>4} ", .{offset});
     // TODO: put back line numbers
 
-    const op: OpCode = @enumFromInt(chunk.code[offset]);
+    const op: OpCode = @fromBackingInt(@intCast(chunk.code[offset]));
     return switch (op) {
         .add => simpleInstruction(m, "OP_ADD", offset),
+        .array => byteInstruction(m, "OP_ARRAY", chunk, offset),
         .band => simpleInstruction(m, "OP_BAND", offset),
         .bnot => simpleInstruction(m, "OP_BNOT", offset),
         .bor => simpleInstruction(m, "OP_BOR", offset),
@@ -37,6 +38,7 @@ pub fn disassembleInstruction(m: io.Handle, heap: *const Heap, chunk: *const Chu
         .false => simpleInstruction(m, "OP_FALSE", offset),
         .get_builtin => byteInstruction(m, "OP_GET_BUILTIN", chunk, offset),
         .get_global => shortInstruction(m, "OP_GET_GLOBAL", chunk, offset),
+        .get_index => simpleInstruction(m, "OP_GET_INDEX", offset),
         .get_local => byteInstruction(m, "OP_GET_LOCAL", chunk, offset),
         .greater => simpleInstruction(m, "OP_GREATER", offset),
         .in => simpleInstruction(m, "OP_IN", offset),

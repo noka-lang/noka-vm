@@ -288,7 +288,7 @@ pub const Compiler = struct {
     }
 
     fn parseFromPrevious(self: *Compiler, prec: Precedence) void {
-        const can_assign = @intFromEnum(prec) <= @intFromEnum(Precedence.assignment);
+        const can_assign = @backingInt(prec) <= @backingInt(Precedence.assignment);
 
         const prefix_rule = getRule(self.previous.type).prefix orelse {
             self.errorAtPrevious("expected expression");
@@ -297,7 +297,7 @@ pub const Compiler = struct {
         self.can_assign = can_assign;
         prefix_rule(self);
 
-        while (@intFromEnum(prec) <= @intFromEnum(getRule(self.current.type).precedence)) {
+        while (@backingInt(prec) <= @backingInt(getRule(self.current.type).precedence)) {
             self.advance();
             const infix_rule = getRule(self.previous.type).infix.?;
             self.can_assign = can_assign;
@@ -321,7 +321,16 @@ pub const Compiler = struct {
     }
 
     fn array(self: *Compiler) void {
-        self.unsupported();
+        var count: usize = 0;
+        while (!self.check(.bracket_right) and !self.check(.eof)) {
+            self.expression();
+            count += 1;
+            if (!self.match(.comma)) break;
+        }
+        self.consume(.bracket_right, "expected ']' after array elements");
+
+        if (count > std.math.maxInt(u8)) return self.errorAtPrevious("too many elements in one array literal");
+        self.emitOpByte(.array, @intCast(count));
     }
 
     fn assign(self: *Compiler) void {
@@ -334,7 +343,7 @@ pub const Compiler = struct {
         const next: Precedence = if (op == .star_star)
             rule.precedence
         else
-            @enumFromInt(@intFromEnum(rule.precedence) + 1);
+            @fromBackingInt(@intCast(@backingInt(rule.precedence) + 1));
 
         self.parsePrecedence(next);
 
@@ -579,7 +588,9 @@ pub const Compiler = struct {
     }
 
     fn index(self: *Compiler) void {
-        self.unsupported();
+        self.expression();
+        self.consume(.bracket_right, "expected ']' after index");
+        self.emitOp(.get_index);
     }
 
     fn literal(self: *Compiler) void {
@@ -893,7 +904,7 @@ pub const Compiler = struct {
     fn emitOpByte(self: *Compiler, op: OpCode, byte: u8) void {
         self.emitOp(op);
         self.emitByte(byte);
-        if (op == .collapse) self.stack_height -= byte;
+        if (op == .collapse or op == .array) self.stack_height -= byte;
     }
 
     fn emitByte(self: *Compiler, byte: u8) void {
@@ -989,11 +1000,11 @@ pub const Compiler = struct {
 
 fn stackEffect(op: OpCode) i8 {
     return switch (op) {
-        .constant, .nil, .true, .false, .get_builtin, .get_global, .get_local => 1, // push one
-        .pop, .print, .define_global, .define_const => -1, // pop one
-        .equal, .greater, .less, .add, .subtract, .multiply, .divide, .modulo, .exponent, .in, .band, .bor, .bxor, .shift_left, .shift_right => -1, // pop two, push one
-        .not, .negate, .bnot => 0, // pop one, push one
-        .set_global, .set_local, .jump, .jump_if_false, .jump_if_not_nil, .jump_if_true, .loop => 0, // peek
+        .array, .constant, .false, .get_builtin, .get_global, .get_local, .nil, .true => 1, // push one
+        .define_const, .define_global, .pop, .print => -1, // pop one
+        .add, .band, .bor, .bxor, .divide, .equal, .exponent, .get_index, .greater, .in, .less, .modulo, .multiply, .shift_left, .shift_right, .subtract => -1, // pop two, push one
+        .bnot, .negate, .not => 0, // pop one, push one
+        .jump, .jump_if_false, .jump_if_not_nil, .jump_if_true, .loop, .set_global, .set_local => 0, // peek
         .collapse => 0, // operand-dependent
         .@"return", _ => 0,
     };

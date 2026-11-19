@@ -9,7 +9,7 @@ pub const size = 1024;
 
 /// Why a machine failed: a panic type (see LANGUAGE.md), a compile error, or a bad disc.
 // TODO: add the rest once something raises them
-pub const Reason = enum { compile, disc, frozen, math, oom, type, undefined };
+pub const Reason = enum { compile, disc, frozen, index, math, oom, stack_overflow, type, undefined };
 
 pub const Report = struct {
     bytes: [size]u8 = undefined,
