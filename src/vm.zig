@@ -468,15 +468,36 @@ const VM = struct {
                             if (key != .number) {
                                 return self.runtimeError(.type, "array index expected number, got {s}", .{key.typeName()});
                             }
-                            const item = arrays.get(&self.machine.heap, a, key.number) catch |e| return switch (e) {
-                                error.Zero => self.runtimeError(.index, "arrays are 1-based, index 0 is invalid", .{}),
-                                error.Fractional => self.runtimeError(.index, "array index expected whole number, got {d}", .{key.number}),
-                            };
+                            const item = arrays.get(&self.machine.heap, a, key.number) catch |e| return self.indexError(e, a, key.number);
                             self.push(item);
                         },
                         // TODO: objects
                         else => return self.runtimeError(.type, "index expected array or object, got {s}", .{target.typeName()}),
                     }
+                },
+                .set_index => {
+                    const target = self.peek(2);
+                    const key = self.peek(1);
+
+                    switch (target) {
+                        .array => |a| {
+                            if (key != .number) {
+                                return self.runtimeError(.type, "array index expected number, got {s}", .{key.typeName()});
+                            }
+                            const heap = &self.machine.heap;
+                            const at = arrays.writePosition(heap, a, key.number) catch |e| return self.indexError(e, a, key.number);
+
+                            const n = arrays.growBytes(heap, a, at);
+                            if (n > 0 and !self.reserve(n)) return self.runtimeError(.oom, "out of memory", .{});
+                            arrays.set(heap, self.peek(2).array, at, self.peek(0));
+                        },
+                        // TODO: objects
+                        else => return self.runtimeError(.type, "index expected array or object, got {s}", .{target.typeName()}),
+                    }
+
+                    const value = self.pop();
+                    self.sp -= 2;
+                    self.push(value);
                 },
                 .bnot => {
                     const v = self.pop();
@@ -597,6 +618,14 @@ const VM = struct {
         const heap = &self.machine.heap;
         if (gc_stress or heap.free() < n) self.collectGarbage();
         return heap.free() >= n;
+    }
+
+    fn indexError(self: *VM, err: arrays.WriteError, array: Ref, index: f64) bool {
+        return switch (err) {
+            error.Zero => self.runtimeError(.index, "arrays are 1-based, index 0 is invalid", .{}),
+            error.Fractional => self.runtimeError(.index, "array index expected whole number, got {d}", .{index}),
+            error.OutOfRange => self.runtimeError(.index, "array index {d} is out of range for length {d}", .{ index, arrays.items(&self.machine.heap, array).len }),
+        };
     }
 
     fn tooDeep(self: *VM) bool {
@@ -1099,6 +1128,81 @@ test "an array literal collects garbage when the heap is full" {
 
 test "arrays that stay reachable fill the heap" {
     try expectFailure("a : []\nwhile true\n  a = [a, a]\nend", .oom, "out of memory");
+}
+
+test "array index write" {
+    try expectOutput("a : [1, 2, 3]\na[2] = 20\na", "[1, 20, 3]");
+    try expectOutput("a : [1, 2, 3]\na[-1] = 30\na", "[1, 2, 30]");
+    try expectOutput("a : [1, 2]\na[1] = 5", "5");
+    try expectOutput("a : [[1], [2]]\na[2][1] = 9\na", "[[1], [9]]");
+    try expectOutput("a : [1]\nb : a\nb[1] = 2\na", "[2]");
+    try expectFailure("a : [1]\n1 + a[1] = 2", .compile, "at '=': invalid assignment target");
+}
+
+test "writing at length + 1 appends" {
+    try expectOutput("items : []\nitems[1] = \"sword\"\nitems", "[\"sword\"]");
+    try expectOutput("a : [1, 2, 3]\na[4] = 4\na[5] = 5\na", "[1, 2, 3, 4, 5]");
+    try expectOutput(
+        \\a: []
+        \\i : 1
+        \\while i <= 100
+        \\  a[i] = i
+        \\  i = i + 1
+        \\end
+        \\[a[1], a[50], a[100], a[101], a[-100]]
+    , "[1, 50, 100, nil, 1]");
+}
+
+test "bad array index writes panic" {
+    try expectFailure("a : [1, 2, 3]\na[5] = 1", .index, "array index 5 is out of range for length 3");
+    try expectFailure("a : [1, 2, 3]\na[-4] = 1", .index, "array index -4 is out of range for length 3");
+    try expectFailure("a : []\na[0] = 1", .index, "arrays are 1-based, index 0 is invalid");
+    try expectFailure("a : [1]\na[1.5] = 1", .index, "array index expected whole number, got 1.5");
+    try expectFailure("a : [1]\na[\"x\"] = 1", .type, "array index expected number, got string");
+    try expectFailure("x : 5\nx[1] = 1", .type, "index expected array or object, got number");
+}
+
+test "an array can hold itself" {
+    try expectOutput("a : [1]\na[1] = a\na", "[[...]]");
+    try expectOutput("a : [1, 2]\na[2] = [a]\na", "[1, [[...]]]");
+    try expectOutput("a : [0]\na[1] = a\na == a", "true");
+    try expectOutput("a : [0]\na[1] = a\na in a", "true");
+    try expectFailure("a : [0]\nb : [0]\na[1] = a\nb[1] = b\na == b", .stack_overflow, "value too deeply nested or cyclic");
+}
+
+test "arrays that grow survive a collection" {
+    try expectOutput(
+        \\keep : []
+        \\i : 1
+        \\while i <= 200
+        \\  keep[i] = "v" + "w"
+        \\  junk : [i, [i]]
+        \\  i = i + 1
+        \\end
+        \\[keep[1], keep[200]]
+    , "[\"vw\", \"vw\"]");
+}
+
+test "growing an array can move it and the value being written" {
+    try expectOutput("junk : [1]\nv : \"a\" + \"b\"\nkeep: []\nkeep[1] = (junk = nil) ?? v\nkeep", "[\"ab\"]");
+}
+
+test "arrays growing side by side keep their values" {
+    try expectOutput(
+        \\a : []
+        \\b : []
+        \\i : 1
+        \\while i <= 9
+        \\  a[i] = i
+        \\  b[i] = -i
+        \\  i = i + 1
+        \\end
+        \\[a, b]
+    , "[[1, 2, 3, 4, 5, 6, 7, 8, 9], [-1, -2, -3, -4, -5, -6, -7, -8, -9]]");
+}
+
+test "an array that keeps growing fills the heap" {
+    try expectFailure("a : []\ni : 1\nwhile true\n  a[i] = i\n  i = i + 1\nend", .oom, "out of memory");
 }
 
 test "string 'in' operator" {

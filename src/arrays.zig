@@ -9,6 +9,7 @@ const Ref = heap_mod.Ref;
 const Value = @import("value.zig").Value;
 
 pub const IndexError = error{ Zero, Fractional };
+pub const WriteError = IndexError || error{OutOfRange};
 
 /// Returns how many bytes `alloc` takes for an array of `len` values.
 pub fn bytes(len: u32) u32 {
@@ -47,6 +48,66 @@ pub fn get(heap: *const Heap, ref: Ref, index: f64) IndexError!Value {
     const values = items(heap, ref);
     const at = try position(index, values.len) orelse return .nil;
     return values[at];
+}
+
+/// Returns where a write at the 1-based `index` lands.
+pub fn writePosition(heap: *const Heap, ref: Ref, index: f64) WriteError!usize {
+    const len = items(heap, ref).len;
+    if (try position(index, len)) |at| return at;
+    if (index == @as(f64, @floatFromInt(len + 1))) return len;
+    return error.OutOfRange;
+}
+
+/// Returns how many bytes `set` allocates to write at `at` (0 unless it appends to a full array).
+pub fn growBytes(heap: *const Heap, ref: Ref, at: usize) u32 {
+    const len: u32 = @intCast(items(heap, ref).len);
+    if (at < len or len < capacity(heap, ref)) return 0;
+
+    return heap_mod.aligned(slotsSize(grownCapacity(len)));
+}
+
+/// Writes `value` at the 0-based `at`
+/// The caller must have `growBytes` free.
+pub fn set(heap: *Heap, ref: Ref, at: usize, value: Value) void {
+    const values = items(heap, ref);
+    if (at < values.len) {
+        values[at] = value;
+        return;
+    }
+
+    if (values.len == capacity(heap, ref)) grow(heap, ref);
+    const slots = heap.object(heap_mod.Collection, ref).slots;
+    heap.object(heap_mod.Slots, slots).len += 1;
+    heap.slotValues(slots)[at] = value;
+}
+
+/// Moves the value of the array at `ref` to new slots with room for more.
+fn grow(heap: *Heap, ref: Ref) void {
+    const old = items(heap, ref);
+    const len: u32 = @intCast(old.len);
+
+    const slots = heap.alloc(.slots, slotsSize(grownCapacity(len))).?;
+    heap.object(heap_mod.Slots, slots).len = len;
+    @memcpy(heap.slotValues(slots), old);
+    heap.object(heap_mod.Collection, ref).slots = slots;
+}
+
+/// Returns how many values the array at `ref` has room for.
+fn capacity(heap: *const Heap, ref: Ref) u32 {
+    const slots = heap.object(heap_mod.Collection, ref).slots;
+    if (slots == heap_mod.none) return 0;
+
+    return (heap.header(slots).size - @sizeOf(heap_mod.Slots)) / @sizeOf(Value);
+}
+
+/// Returns how many values an array of `len` values has room for after it grows.
+fn grownCapacity(len: u32) u32 {
+    return @max(4, len * 2);
+}
+
+/// Returns how many bytes a `Slots` object with room for `n` values takes, before alignment.
+fn slotsSize(n: u32) u32 {
+    return @sizeOf(heap_mod.Slots) + n * @sizeOf(Value);
 }
 
 /// Returns whether some value of the array at `ref` equals `needle`.

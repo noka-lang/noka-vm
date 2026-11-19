@@ -505,8 +505,7 @@
   },
   "Arrays > Creating Arrays #1": {
     "hash": "cdbf8d1f3a",
-    "kind": "compiles",
-    "pending": true
+    "kind": "compiles"
   },
   "Arrays > Accessing Values #1": {
     "hash": "dd9ad95028",

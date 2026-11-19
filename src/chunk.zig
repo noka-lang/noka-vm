@@ -34,6 +34,7 @@ pub const OpCode = enum(u8) {
     // arrays and objects
     array,
     get_index,
+    set_index,
     // TODO: label
     jump,
     jump_if_false,

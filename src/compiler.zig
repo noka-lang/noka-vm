@@ -588,8 +588,16 @@ pub const Compiler = struct {
     }
 
     fn index(self: *Compiler) void {
+        const can_assign = self.can_assign;
         self.expression();
         self.consume(.bracket_right, "expected ']' after index");
+
+        if (can_assign and self.match(.equal)) {
+            self.expression();
+            self.emitOp(.set_index);
+            return;
+        }
+
         self.emitOp(.get_index);
     }
 
@@ -1004,6 +1012,7 @@ fn stackEffect(op: OpCode) i8 {
         .define_const, .define_global, .pop, .print => -1, // pop one
         .add, .band, .bor, .bxor, .divide, .equal, .exponent, .get_index, .greater, .in, .less, .modulo, .multiply, .shift_left, .shift_right, .subtract => -1, // pop two, push one
         .bnot, .negate, .not => 0, // pop one, push one
+        .set_index => -2, // pop three, push one
         .jump, .jump_if_false, .jump_if_not_nil, .jump_if_true, .loop, .set_global, .set_local => 0, // peek
         .collapse => 0, // operand-dependent
         .@"return", _ => 0,
