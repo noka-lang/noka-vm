@@ -1184,6 +1184,7 @@ test "arrays that grow survive a collection" {
 }
 
 test "growing an array can move it and the value being written" {
+    // `junk` dies just before the write, without another allocation that would collect it first.
     try expectOutput("junk : [1]\nv : \"a\" + \"b\"\nkeep: []\nkeep[1] = (junk = nil) ?? v\nkeep", "[\"ab\"]");
 }
 

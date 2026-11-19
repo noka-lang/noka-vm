@@ -66,7 +66,7 @@ pub fn growBytes(heap: *const Heap, ref: Ref, at: usize) u32 {
     return heap_mod.aligned(slotsSize(grownCapacity(len)));
 }
 
-/// Writes `value` at the 0-based `at`
+/// Writes `value` at the 0-based `at`.
 /// The caller must have `growBytes` free.
 pub fn set(heap: *Heap, ref: Ref, at: usize, value: Value) void {
     const values = items(heap, ref);
@@ -81,7 +81,7 @@ pub fn set(heap: *Heap, ref: Ref, at: usize, value: Value) void {
     heap.slotValues(slots)[at] = value;
 }
 
-/// Moves the value of the array at `ref` to new slots with room for more.
+/// Moves the values of the array at `ref` to new slots with room for more.
 fn grow(heap: *Heap, ref: Ref) void {
     const old = items(heap, ref);
     const len: u32 = @intCast(old.len);
