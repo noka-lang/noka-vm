@@ -1279,7 +1279,7 @@ test "an object literal holds up to 127 keys" {
 test "object field reads" {
     try expectOutput("info : {name: \"noka\", ver: 2}\ninfo.name", "noka");
     try expectOutput("info : {name: \"noka\", ver: 2}\ninfo[\"ver\"]", "2");
-    try expectOutput("info : {name: \"noka\"}\n[info.missing, info[\"missin\"]]", "[nil, nil]");
+    try expectOutput("info : {name: \"noka\"}\n[info.missing, info[\"missing\"]]", "[nil, nil]");
     try expectOutput("info : {name: \"noka\"}\ninfo[\"na\" + \"me\"]", "noka");
     try expectOutput("{next: 1}.next", "1");
     try expectOutput("{a: {b: [5]}}.a.b[1]", "5");
@@ -1296,7 +1296,7 @@ test "bad field reads panic" {
     try expectFailure("{a: 1}.1", .compile, "at '1': expected field name after '.'");
 }
 
-test "object eqality is deep" {
+test "object equality is deep" {
     try expectOutput("{} == {}", "true");
     try expectOutput("{a: 1, b: 2} == {b: 2, a: 1}", "true");
     try expectOutput("{a: 1} == {a: 2}", "false");

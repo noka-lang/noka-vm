@@ -115,7 +115,6 @@ pub const Value = union(enum) {
                 }
                 io.print(m, "]");
             },
-            // TODO: print contents once programs can make objects
             .object => |o| {
                 if (path.len == depth_max or path.contains(o)) return io.print(m, "{...}");
                 path.refs[path.len] = o;
