@@ -29,7 +29,7 @@ pub const Token = struct {
     message: ?[]const u8 = null,
 };
 
-const keywords = std.StaticStringMap(TokenType).initComptime(.{
+pub const keywords = std.StaticStringMap(TokenType).initComptime(.{
     .{ "and", .@"and" },
     .{ "band", .band },
     .{ "bnot", .bnot },
@@ -99,6 +99,8 @@ pub const Scanner = struct {
             ')' => self.make(.paren_right),
             '[' => self.make(.bracket_left),
             ']' => self.make(.bracket_right),
+            '{' => self.make(.curly_left),
+            '}' => self.make(.curly_right),
             '+' => self.make(.plus),
             '-' => self.make(if (self.match('>')) .case_arrow else .minus),
             '*' => self.make(if (self.match('*')) .star_star else .star),

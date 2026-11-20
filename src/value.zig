@@ -3,6 +3,7 @@ const io = @import("io.zig");
 const heap_mod = @import("heap.zig");
 const strings = @import("strings.zig");
 const arrays = @import("arrays.zig");
+const objects = @import("objects.zig");
 
 /// How many arrays and objects deep `equals` and `print` go.
 pub const depth_max = 64;
@@ -29,7 +30,7 @@ pub const Value = union(enum) {
     }
 
     /// Returns whether `self` and `b` have the same contents.
-    /// Fails if it has to look more than `depth_max` arrays deep.
+    /// Fails if it has to look more than `depth_max` arrays/objects deep.
     pub fn equals(self: Value, b: Value, heap: *const heap_mod.Heap) error{TooDeep}!bool {
         return self.equalsAt(b, heap, 0);
     }
@@ -55,8 +56,22 @@ pub const Value = union(enum) {
                 }
                 return true;
             },
-            // TODO: deep equality once programs can make objects
-            .object => self.object == b.object,
+            .object => {
+                if (self.object == b.object) return true;
+
+                const xs = objects.entries(heap, self.object);
+                const ys = objects.entries(heap, b.object);
+                if (xs.len != ys.len) return false;
+                if (depth == depth_max) return error.TooDeep;
+
+                // Stored values are never nil.
+                var i: usize = 0;
+                while (i < xs.len) : (i += 2) {
+                    const y = objects.get(heap, b.object, xs[i].string);
+                    if (!try xs[i + 1].equalsAt(y, heap, depth + 1)) return false;
+                }
+                return true;
+            },
             // TODO: function, error
         };
     }
@@ -101,7 +116,23 @@ pub const Value = union(enum) {
                 io.print(m, "]");
             },
             // TODO: print contents once programs can make objects
-            .object => io.print(m, "<object>"),
+            .object => |o| {
+                if (path.len == depth_max or path.contains(o)) return io.print(m, "{...}");
+                path.refs[path.len] = o;
+                path.len += 1;
+                defer path.len -= 1;
+
+                io.print(m, "{");
+                const pairs = objects.entries(heap, o);
+                var i: usize = 0;
+                while (i < pairs.len) : (i += 2) {
+                    if (i > 0) io.print(m, ", ");
+                    printKey(m, strings.bytes(heap, pairs[i].string));
+                    io.print(m, ": ");
+                    pairs[i + 1].printInside(m, heap, path);
+                }
+                io.print(m, "}");
+            },
             else => self.print(m, heap),
         }
     }
@@ -116,6 +147,19 @@ const Path = struct {
         return std.mem.indexOfScalar(heap_mod.Ref, self.refs[0..self.len], ref) != null;
     }
 };
+
+/// Prints an object key, in quotes if it couldn't be written bare in source.
+fn printKey(m: io.Handle, key: []const u8) void {
+    if (key.len > 0 and !std.ascii.isDigit(key[0]) and isWord(key)) return io.print(m, key);
+    printQuoted(m, key);
+}
+
+fn isWord(text: []const u8) bool {
+    for (text) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+    }
+    return true;
+}
 
 /// Prints `text` in double quotes, escaping `"`, `\`, and newlines.
 fn printQuoted(m: io.Handle, text: []const u8) void {

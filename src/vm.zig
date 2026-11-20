@@ -13,6 +13,7 @@ const Heap = @import("heap.zig").Heap;
 const Ref = @import("heap.zig").Ref;
 const strings = @import("strings.zig");
 const arrays = @import("arrays.zig");
+const objects = @import("objects.zig");
 const report_mod = @import("report.zig");
 const Reason = report_mod.Reason;
 const gc_stress = @import("build_options").gc_stress;
@@ -445,7 +446,12 @@ const VM = struct {
                             break :found std.mem.indexOf(u8, strings.bytes(heap, s), strings.bytes(heap, needle.string)) != null;
                         },
                         .array => |a| arrays.contains(heap, a, needle) catch return self.tooDeep(),
-                        // TODO: objects
+                        .object => |o| found: {
+                            if (needle != .string) {
+                                return self.runtimeError(.type, "object key expected string, got {s}", .{needle.typeName()});
+                            }
+                            break :found objects.has(heap, o, needle.string);
+                        },
                         else => return self.runtimeError(.type, "'in' expected array, object, or string, got {s}", .{haystack.typeName()}),
                     };
                     self.push(.{ .boolean = found });
@@ -459,6 +465,15 @@ const VM = struct {
                     self.sp -= n;
                     self.push(.{ .array = ref });
                 },
+                .object => {
+                    const pairs = self.readByte();
+                    if (!self.reserve(objects.bytes(pairs))) return self.runtimeError(.oom, "out of memory", .{});
+
+                    const n = 2 * @as(usize, pairs);
+                    const ref = objects.alloc(&self.machine.heap, self.stack[self.sp - n .. self.sp]).?;
+                    self.sp -= n;
+                    self.push(.{ .object = ref });
+                },
                 .get_index => {
                     const key = self.pop();
                     const target = self.pop();
@@ -471,7 +486,12 @@ const VM = struct {
                             const item = arrays.get(&self.machine.heap, a, key.number) catch |e| return self.indexError(e, a, key.number);
                             self.push(item);
                         },
-                        // TODO: objects
+                        .object => |o| {
+                            if (key != .string) {
+                                return self.runtimeError(.type, "object key expected string, got {s}", .{key.typeName()});
+                            }
+                            self.push(objects.get(&self.machine.heap, o, key.string));
+                        },
                         else => return self.runtimeError(.type, "index expected array or object, got {s}", .{target.typeName()}),
                     }
                 },
@@ -498,6 +518,15 @@ const VM = struct {
                     const value = self.pop();
                     self.sp -= 2;
                     self.push(value);
+                },
+                .get_field => {
+                    const key = self.readConstant().string;
+                    const target = self.pop();
+
+                    if (target != .object) {
+                        return self.runtimeError(.type, "field access expected object, got {s}", .{target.typeName()});
+                    }
+                    self.push(objects.get(&self.machine.heap, target.object, key));
                 },
                 .bnot => {
                     const v = self.pop();
@@ -1206,6 +1235,138 @@ test "an array that keeps growing fills the heap" {
     try expectFailure("a : []\ni : 1\nwhile true\n  a[i] = i\n  i = i + 1\nend", .oom, "out of memory");
 }
 
+test "good object literals" {
+    try expectOutput("{}", "{}");
+    try expectOutput("{x: 1, y: 2}", "{x: 1, y: 2}");
+    try expectOutput("name : \"noka\"\nver : 2\n{name, ver}", "{name: \"noka\", ver: 2}");
+    try expectOutput("{\"max-hp\": 100, \"save path\": \"disc0\"}", "{\"max-hp\": 100, \"save path\": \"disc0\"}");
+    try expectOutput("{\"plain\": 1, \"_x2\": 2}", "{plain: 1, _x2: 2}");
+    try expectOutput("{\"\": 1, \"1a\": 2, \"a\\\"b\": 3}", "{\"\": 1, \"1a\": 2, \"a\\\"b\": 3}");
+    try expectOutput("{next: 1, nil: 2}", "{next: 1, nil: 2}");
+    try expectOutput("{a: nil, b: 1}", "{b: 1}");
+    try expectOutput("{a: nil}", "{}");
+    try expectOutput("{a: [1, {b: \"c\"}]}", "{a: [1, {b: \"c\"}]}");
+    try expectOutput("{x: 1,}", "{x: 1}");
+}
+
+test "bad object literals" {
+    try expectFailure("{a: 1, a: 2}", .compile, "at 'a': duplicate key 'a'");
+    try expectFailure("{a: 1, \"a\": 2}", .compile, "at '\"a\"': duplicate key 'a'");
+    try expectFailure("{next}", .compile, "at '}': expected ':' after key");
+    try expectFailure("{\"a\"}", .compile, "at '}': expected ':' after key");
+    try expectFailure("{a 1}", .compile, "at '1': expected '}' after object fields");
+    try expectFailure("{1: 2}", .compile, "at '1': expected key");
+    try expectFailure("x : 1\n{x = 2}", .compile, "at '=': expected '}' after object fields");
+    try expectFailure("{a: 1", .compile, "at end: expected '}' after object fields");
+}
+
+test "an object literal holds up to 127 keys" {
+    var buf: [2048]u8 = undefined;
+
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.writeAll("{");
+    for (0..128) |i| try w.print("k{d}: {d}, ", .{ i, i });
+    try w.writeAll("}.k127");
+    try expectFailure(w.buffered(), .compile, "at 'k127': too many keys in one object literal");
+
+    w = .fixed(&buf);
+    try w.writeAll("{");
+    for (0..127) |i| try w.print("k{d}: {d}, ", .{ i, i });
+    try w.writeAll("}.k126");
+    try expectOutput(w.buffered(), "126");
+}
+
+test "object field reads" {
+    try expectOutput("info : {name: \"noka\", ver: 2}\ninfo.name", "noka");
+    try expectOutput("info : {name: \"noka\", ver: 2}\ninfo[\"ver\"]", "2");
+    try expectOutput("info : {name: \"noka\"}\n[info.missing, info[\"missin\"]]", "[nil, nil]");
+    try expectOutput("info : {name: \"noka\"}\ninfo[\"na\" + \"me\"]", "noka");
+    try expectOutput("{next: 1}.next", "1");
+    try expectOutput("{a: {b: [5]}}.a.b[1]", "5");
+    try expectOutput("o : {a: nil}\no.a", "nil");
+    try expectOutput("{a: \"b\"}.b", "nil");
+}
+
+test "bad field reads panic" {
+    try expectFailure("n : 5\nn.x", .type, "field access expected object, got number");
+    try expectFailure("nil.x", .type, "field access expected object, got nil");
+    try expectFailure("true.x", .type, "field access expected object, got boolean");
+    try expectFailure("[1].x", .type, "field access expected object, got array");
+    try expectFailure("{a: 1}[1]", .type, "object key expected string, got number");
+    try expectFailure("{a: 1}.1", .compile, "at '1': expected field name after '.'");
+}
+
+test "object eqality is deep" {
+    try expectOutput("{} == {}", "true");
+    try expectOutput("{a: 1, b: 2} == {b: 2, a: 1}", "true");
+    try expectOutput("{a: 1} == {a: 2}", "false");
+    try expectOutput("{a: 1} == {a: 1, b: 2}", "false");
+    try expectOutput("{a: 1, b: 2} == {a: 1}", "false");
+    try expectOutput("{a: 1} == {b: 1}", "false");
+    try expectOutput("{a: [1]} == {a: [1]}", "true");
+    try expectOutput("{a: \"x\" + \"y\"} == {a: \"xy\"}", "true");
+    try expectOutput("{a: nil} == {}", "true");
+    try expectOutput("{} == []", "false");
+    try expectOutput("o : {a: 0 / 0}\no == o", "true");
+}
+
+/// Returns a program that wraps two empty objects in `wraps` objects each, then runs `tail`.
+fn nestObjects(buf: []u8, wraps: usize, tail: []const u8) ![]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    try w.print("a : {{}}\nb : {{}}\ni : 0\nwhile i < {d}\n  a = {{k: a}}\n  b = {{k: b}}\n  i = i + 1\nend\n", .{wraps});
+    try w.writeAll(tail);
+
+    return w.buffered();
+}
+
+test "object equality goes 64 objects deep" {
+    var buf: [256]u8 = undefined;
+
+    try expectOutput(try nestObjects(&buf, 63, "a == b"), "true");
+    try expectFailure(try nestObjects(&buf, 64, "a == b"), .stack_overflow, "value too deeply nested or cyclic");
+    try expectFailure(try nestObjects(&buf, 63, "[a] == [b]"), .stack_overflow, "value too deeply nested or cyclic");
+}
+
+test "object printing goes 64 objects deep" {
+    var buf: [256]u8 = undefined;
+    var expected: [325]u8 = undefined;
+
+    for (0..63) |i| expected[i * 4 ..][0..4].* = "{k: ".*;
+    expected[252..254].* = "{}".*;
+    @memset(expected[254..317], '}');
+    try expectOutput(try nestObjects(&buf, 63, "a"), expected[0..317]);
+
+    for (0..64) |i| expected[i * 4 ..][0..4].* = "{k: ".*;
+    expected[256..261].* = "{...}".*;
+    @memset(expected[261..325], '}');
+    try expectOutput(try nestObjects(&buf, 64, "a"), &expected);
+}
+
+test "object 'in' operator" {
+    try expectOutput("\"a\" in {a: 1}", "true");
+    try expectOutput("\"b\" in {a: 1}", "false");
+    try expectOutput("\"b\" not in {a: 1}", "true");
+    try expectOutput("\"a\" in {a: nil}", "false");
+    try expectOutput("\"x\" + \"y\" in {xy: 1}", "true");
+    try expectFailure("1 in {a: 1}", .type, "object key expected string, got number");
+}
+
+test "objects and what they hold survive a collection" {
+    try expectOutput(
+        \\keep : {name: "a" + "b", inner: {v: "c" + "d"}}
+        \\i: 0
+        \\while i < 10000
+        \\  junk : {i: i, s: "e" + "f", inner: {i: i}}
+        \\  i = i + 1
+        \\end
+        \\keep
+    , "{name: \"ab\", inner: {v: \"cd\"}}");
+}
+
+test "objects that stay reachable fill the heap" {
+    try expectFailure("o: {}\nwhile true\n  o = {x: o, y: o}\nend", .oom, "out of memory");
+}
+
 test "string 'in' operator" {
     try expectOutput("\"ok\" in \"it is ok\"", "true");
     try expectOutput("\"no\" in \"it is ok\"", "false");
@@ -1389,7 +1550,6 @@ test "unimplemented syntax is a compile error" {
     try expectFailure("1 + for", .compile, "at 'for': not supported (yet)");
     try expectFailure("x : fn", .compile, "at 'fn': not supported (yet)");
     try expectFailure("this", .compile, "at 'this': not supported (yet)");
-    try expectFailure("x : 1\nx.y", .compile, "at '.': not supported (yet)");
     try expectFailure("x : 1\nx(", .compile, "at '(': not supported (yet)");
 }
 

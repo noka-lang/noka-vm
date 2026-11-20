@@ -8,6 +8,7 @@ const Chunk = chunk_mod.Chunk;
 const OpCode = chunk_mod.OpCode;
 const Value = @import("value.zig").Value;
 const Heap = @import("heap.zig").Heap;
+const Ref = @import("heap.zig").Ref;
 const strings = @import("strings.zig");
 const builtins = @import("builtins.zig");
 const globals = @import("globals.zig");
@@ -38,6 +39,8 @@ const Precedence = enum(u8) {
 };
 
 const Mutability = globals.Mutability;
+
+const object_keys_max = 127;
 
 pub const Compiler = struct {
     scanner: Scanner,
@@ -555,7 +558,12 @@ pub const Compiler = struct {
     }
 
     fn dot(self: *Compiler) void {
-        self.unsupported();
+        if (!isName(self.current)) return self.errorAtCurrent("expected field name after '.'");
+        self.advance();
+
+        const key = self.internName(self.previous) orelse return;
+        const slot = self.chunk.addConstant(.{ .string = key }) orelse return;
+        self.emitOpWithIndex(.get_field, slot);
     }
 
     fn endBranch(self: *Compiler) void {
@@ -626,7 +634,48 @@ pub const Compiler = struct {
     }
 
     fn object(self: *Compiler) void {
-        self.unsupported();
+        var keys: [object_keys_max]Ref = undefined;
+        var count: usize = 0;
+        while (!self.check(.curly_right) and !self.check(.eof)) {
+            if (count == object_keys_max) return self.errorAtCurrent("too many keys in one object literal");
+
+            const key = self.objectKey() orelse return;
+            if (std.mem.indexOfScalar(Ref, keys[0..count], key) != null) {
+                return self.errorAtPreviousFmt("duplicate key '{s}'", .{strings.bytes(self.heap, key)});
+            }
+            keys[count] = key;
+            count += 1;
+
+            if (self.match(.colon)) {
+                self.expression();
+            } else if (self.previous.type == .identifier) {
+                // Shorthand: `{name}` = `{name: name}`.
+                self.can_assign = false;
+                self.variable();
+            } else {
+                return self.errorAtCurrent("expected ':' after key");
+            }
+
+            if (!self.match(.comma)) break;
+        }
+        self.consume(.curly_right, "expected '}' after object fields");
+
+        self.emitOpByte(.object, @intCast(count));
+    }
+
+    fn objectKey(self: *Compiler) ?Ref {
+        var key: ?Ref = null;
+        if (self.match(.string)) {
+            key = self.internString();
+        } else if (isName(self.current)) {
+            self.advance();
+            key = self.internName(self.previous);
+        } else {
+            self.errorAtCurrent("expected key");
+        }
+
+        if (key) |k| self.emitConstant(.{ .string = k });
+        return key;
     }
 
     fn optional(self: *Compiler) void {
@@ -662,6 +711,12 @@ pub const Compiler = struct {
     }
 
     fn string(self: *Compiler) void {
+        const s = self.internString() orelse return;
+        self.emitConstant(.{ .string = s });
+    }
+
+    /// Returns the interned text of the string literal just consumed, or null on error.
+    fn internString(self: *Compiler) ?Ref {
         const body = self.previous.lexeme[1 .. self.previous.lexeme.len - 1];
 
         // First pass: check the escapes and count the bytes they represent.
@@ -672,7 +727,7 @@ pub const Compiler = struct {
                 i += 1;
                 if (escape(body[i]) == null) {
                     self.errorAtPreviousFmt("unknown escape '\\{c}'", .{body[i]});
-                    return;
+                    return null;
                 }
             }
             len += 1;
@@ -680,7 +735,7 @@ pub const Compiler = struct {
 
         const ref = strings.allocPermanent(self.heap, len) orelse {
             self.errorAtPrevious("out of string memory");
-            return;
+            return null;
         };
 
         // Second pass: write the bytes.
@@ -698,12 +753,18 @@ pub const Compiler = struct {
         }
         strings.seal(self.heap, ref);
 
-        const s = strings.adopt(self.heap, ref) orelse {
+        return strings.adopt(self.heap, ref) orelse {
             self.errorAtPrevious("out of string memory");
-            return;
+            return null;
         };
+    }
 
-        self.emitConstant(.{ .string = s });
+    /// Returns the interned text of `name`, or null on error.
+    fn internName(self: *Compiler, name: Token) ?Ref {
+        return strings.intern(self.heap, name.lexeme) orelse {
+            self.errorAt(name, "out of string memory");
+            return null;
+        };
     }
 
     /// Returns the byte that `\c` stands for, or null for an unknown escape.
@@ -913,6 +974,7 @@ pub const Compiler = struct {
         self.emitOp(op);
         self.emitByte(byte);
         if (op == .collapse or op == .array) self.stack_height -= byte;
+        if (op == .object) self.stack_height -= 2 * @as(i16, byte);
     }
 
     fn emitByte(self: *Compiler, byte: u8) void {
@@ -1006,12 +1068,16 @@ pub const Compiler = struct {
     }
 };
 
+fn isName(t: Token) bool {
+    return t.type == .identifier or scanner_mod.keywords.has(t.lexeme);
+}
+
 fn stackEffect(op: OpCode) i8 {
     return switch (op) {
-        .array, .constant, .false, .get_builtin, .get_global, .get_local, .nil, .true => 1, // push one
+        .array, .constant, .false, .get_builtin, .get_global, .get_local, .nil, .object, .true => 1, // push one
         .define_const, .define_global, .pop, .print => -1, // pop one
         .add, .band, .bor, .bxor, .divide, .equal, .exponent, .get_index, .greater, .in, .less, .modulo, .multiply, .shift_left, .shift_right, .subtract => -1, // pop two, push one
-        .bnot, .negate, .not => 0, // pop one, push one
+        .bnot, .get_field, .negate, .not => 0, // pop one, push one
         .set_index => -2, // pop three, push one
         .jump, .jump_if_false, .jump_if_not_nil, .jump_if_true, .loop, .set_global, .set_local => 0, // peek
         .collapse => 0, // operand-dependent
