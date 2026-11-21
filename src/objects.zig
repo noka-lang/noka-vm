@@ -54,6 +54,37 @@ pub fn has(heap: *const Heap, ref: Ref, key: Ref) bool {
     return find(heap, entries(heap, ref), key) != null;
 }
 
+/// Returns how many bytes `set` allocates to give `key` the value `value`.
+pub fn growBytes(heap: *const Heap, ref: Ref, key: Ref, value: Value) u32 {
+    const pairs = entries(heap, ref);
+    if (value == .nil or find(heap, pairs, key) != null) return 0;
+
+    return arrays.growBytes(heap, ref, pairs.len);
+}
+
+/// Gives `key` the value `value` in the object at `ref`.
+/// Removes the key when `value` is nil.
+pub fn set(heap: *Heap, ref: Ref, key: Ref, value: Value) void {
+    const pairs = entries(heap, ref);
+    const at = find(heap, pairs, key) orelse {
+        if (value == .nil) return;
+
+        // Room for the key means room for its value.
+        arrays.set(heap, ref, pairs.len, .{ .string = key });
+        arrays.set(heap, ref, pairs.len + 1, value);
+        return;
+    };
+
+    if (value != .nil) {
+        pairs[at + 1] = value;
+        return;
+    }
+
+    // Slide the later keys down to keep the insertion order.
+    std.mem.copyForwards(Value, pairs[at..], pairs[at + 2 ..]);
+    heap.object(heap_mod.Slots, heap.object(heap_mod.Collection, ref).slots).len -= 2;
+}
+
 /// Returns where `key` is in `pairs`, or null if it isn't there.
 fn find(heap: *const Heap, pairs: []const Value, key: Ref) ?usize {
     var i: usize = 0;

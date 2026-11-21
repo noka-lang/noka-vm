@@ -58,6 +58,7 @@ pub fn disassembleInstruction(m: io.Handle, heap: *const Heap, chunk: *const Chu
         .pop => simpleInstruction(m, "OP_POP", offset),
         .print => simpleInstruction(m, "OP_PRINT", offset),
         .@"return" => simpleInstruction(m, "OP_RETURN", offset),
+        .set_field => constantInstruction(m, heap, "OP_SET_FIELD", chunk, offset),
         .set_global => shortInstruction(m, "OP_SET_GLOBAL", chunk, offset),
         .set_index => simpleInstruction(m, "OP_SET_INDEX", offset),
         .set_local => byteInstruction(m, "OP_SET_LOCAL", chunk, offset),

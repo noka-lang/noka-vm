@@ -37,6 +37,7 @@ pub const OpCode = enum(u8) {
     get_index,
     set_index,
     get_field,
+    set_field,
     // TODO: label
     jump,
     jump_if_false,

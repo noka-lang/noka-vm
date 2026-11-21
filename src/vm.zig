@@ -511,7 +511,17 @@ const VM = struct {
                             if (n > 0 and !self.reserve(n)) return self.runtimeError(.oom, "out of memory", .{});
                             arrays.set(heap, self.peek(2).array, at, self.peek(0));
                         },
-                        // TODO: objects
+                        .object => |o| {
+                            if (key != .string) {
+                                return self.runtimeError(.type, "object key expected string, got {s}", .{key.typeName()});
+                            }
+                            const heap = &self.machine.heap;
+
+                            // Growing can collect, which moves the object, the key, and the value.
+                            const n = objects.growBytes(heap, o, key.string, self.peek(0));
+                            if (n > 0 and !self.reserve(n)) return self.runtimeError(.oom, "out of memory", .{});
+                            objects.set(heap, self.peek(2).object, self.peek(1).string, self.peek(0));
+                        },
                         else => return self.runtimeError(.type, "index expected array or object, got {s}", .{target.typeName()}),
                     }
 
@@ -527,6 +537,24 @@ const VM = struct {
                         return self.runtimeError(.type, "field access expected object, got {s}", .{target.typeName()});
                     }
                     self.push(objects.get(&self.machine.heap, target.object, key));
+                },
+                .set_field => {
+                    const key = self.readConstant().string;
+                    const target = self.peek(1);
+
+                    if (target != .object) {
+                        return self.runtimeError(.type, "field access expected object, got {s}", .{target.typeName()});
+                    }
+                    const heap = &self.machine.heap;
+
+                    // Growing can collect, which moves the object and the value, but not the key since it is constant.
+                    const n = objects.growBytes(heap, target.object, key, self.peek(0));
+                    if (n > 0 and !self.reserve(n)) return self.runtimeError(.oom, "out of memory", .{});
+                    objects.set(heap, self.peek(1).object, key, self.peek(0));
+
+                    const value = self.pop();
+                    self.sp -= 1;
+                    self.push(value);
                 },
                 .bnot => {
                     const v = self.pop();
@@ -1365,6 +1393,80 @@ test "objects and what they hold survive a collection" {
 
 test "objects that stay reachable fill the heap" {
     try expectFailure("o: {}\nwhile true\n  o = {x: o, y: o}\nend", .oom, "out of memory");
+}
+
+test "object field writes" {
+    try expectOutput("info : {}\ninfo.name = \"noka\"\ninfo[\"ver\"] = 2\ninfo", "{name: \"noka\", ver: 2}");
+    try expectOutput("o : {a: 1, b: 2}\no.a = 3\no", "{a: 3, b: 2}");
+    try expectOutput("o : {a: 1}\no.a = 5", "5");
+    try expectOutput("o : {a: {b: 1}}\no.a.b = 2\no", "{a: {b: 2}}");
+    try expectOutput("o : {}\np : o\np.x = 1\no", "{x: 1}");
+    try expectOutput("o : {}\no[\"na\" + \"me\"] = 1\no.name", "1");
+    try expectOutput("o : {}\no.next = 1\no", "{next: 1}");
+    try expectOutput("o : {a: [1]}\no.a[1] = 2\no", "{a: [2]}");
+    try expectOutput("a : [{}]\na[1].x = 1\na", "[{x: 1}]");
+    try expectOutput("do\n  o : {}\n  o.a = 1\n  b : 2\n  b\nend", "2");
+    try expectFailure("o : {a: 1}\n1 + o.a = 2", .compile, "at '=': invalid assignment target");
+}
+
+test "assigning nil deletes a key" {
+    try expectOutput("info : {name: \"noka\", ver: 2}\ninfo.name = nil\n[\"name\" in info, info]", "[false, {ver: 2}]");
+    try expectOutput("o : {a: 1, b: 2, c: 3}\no.a = nil\no", "{b: 2, c: 3}");
+    try expectOutput("o : {a: 1}\no.zz = nil\no", "{a: 1}");
+    try expectOutput("o : {a: 1, b: 2}\no.a = nil\no.a = 3\no", "{b: 2, a: 3}");
+    try expectOutput("o : {a: 1, b: 2}\no[\"a\"] = nil\no.b = nil\no == {}", "true");
+}
+
+test "bad fields writes panic" {
+    try expectFailure("n : 5\nn.x = 1", .type, "field access expected object, got number");
+    try expectFailure("a : [1]\na.x = 1", .type, "field access expected object, got array");
+    try expectFailure("o : {}\no[1] = 2", .type, "object key expected string, got number");
+}
+
+test "objects grow as keys are added" {
+    try expectOutput(
+        \\o : {}
+        \\k : "k"
+        \\i : 0
+        \\while i < 50
+        \\  o[k] = i
+        \\  k = k + "x"
+        \\  i = i + 1
+        \\end
+        \\[o.k, o["kxx"], o[k], "k" in o]
+    , "[0, 2, nil, true]");
+}
+
+test "an object can hold itself" {
+    try expectOutput("o : {}\no.me = o\no", "{me: {...}}");
+    try expectOutput("o : {}\no.me = o\no == o", "true");
+    try expectOutput("a : [0]\no : {a}\na[1] = o\na", "[{a: [...]}]");
+    try expectFailure("a : {}\nb : {}\na.k = a\nb.k = b\na == b", .stack_overflow, "value too deeply nested or cyclic");
+}
+
+test "growing an object can move it, the key and the value being written" {
+    // `junk` dies just before the write, without another allocation that would collect it first.
+    try expectOutput("junk : [1]\nk : \"a\" + \"b\"\nv : \"c\" + \"d\"\no : {}\no[k] = (junk = nil) ?? v\no", "{ab: \"cd\"}");
+    try expectOutput("junk : [1]\nv : \"c\" + \"d\"\no : {}\no.ab = (junk = nil) ?? v\no", "{ab: \"cd\"}");
+}
+
+test "growing an object collects garbage when the heap is full" {
+    // The growth only fits once the previous `s` is collected.
+    for ([_][]const u8{ "o.f = 6", "o[\"f\"] = 6" }) |write| {
+        var source: [40 * 1024]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&source);
+        try w.writeAll("o : {a: 1, b: 2, c: 3, d: 4, e: 5}\npad : \"");
+        for (0..32 * 1024 - 660) |_| try w.writeByte('x');
+        try w.writeAll("\"\ns : \"ab\"\n");
+        for (0..15) |_| try w.writeAll("s = s + s\n");
+        try w.print("{s}\no", .{write});
+
+        try expectOutput(w.buffered(), "{a: 1, b: 2, c: 3, d: 4, e: 5, f: 6}");
+    }
+}
+
+test "an object that keeps growing fills the heap" {
+    try expectFailure("o : {}\nk : \"k\"\nwhile true\n  o[k] = 1\n  k = k + \"x\"\nend", .oom, "out of memory");
 }
 
 test "string 'in' operator" {

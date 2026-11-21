@@ -563,6 +563,12 @@ pub const Compiler = struct {
 
         const key = self.internName(self.previous) orelse return;
         const slot = self.chunk.addConstant(.{ .string = key }) orelse return;
+        if (self.can_assign and self.match(.equal)) {
+            self.expression();
+            self.emitOpWithIndex(.set_field, slot);
+            return;
+        }
+
         self.emitOpWithIndex(.get_field, slot);
     }
 
@@ -1076,7 +1082,7 @@ fn stackEffect(op: OpCode) i8 {
     return switch (op) {
         .array, .constant, .false, .get_builtin, .get_global, .get_local, .nil, .object, .true => 1, // push one
         .define_const, .define_global, .pop, .print => -1, // pop one
-        .add, .band, .bor, .bxor, .divide, .equal, .exponent, .get_index, .greater, .in, .less, .modulo, .multiply, .shift_left, .shift_right, .subtract => -1, // pop two, push one
+        .add, .band, .bor, .bxor, .divide, .equal, .exponent, .get_index, .greater, .in, .less, .modulo, .multiply, .set_field, .shift_left, .shift_right, .subtract => -1, // pop two, push one
         .bnot, .get_field, .negate, .not => 0, // pop one, push one
         .set_index => -2, // pop three, push one
         .jump, .jump_if_false, .jump_if_not_nil, .jump_if_true, .loop, .set_global, .set_local => 0, // peek
