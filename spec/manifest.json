@@ -570,8 +570,7 @@
   },
   "Objects > Setting Values #1": {
     "hash": "679c0fe61a",
-    "kind": "compiles",
-    "pending": true
+    "kind": "compiles"
   },
   "Objects > Object Spread #1": {
     "hash": "35db225977",

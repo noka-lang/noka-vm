@@ -106,7 +106,16 @@ pub const Scanner = struct {
             '*' => self.make(if (self.match('*')) .star_star else .star),
             '/' => self.make(.slash),
             '%' => self.make(.modulo),
-            '?' => self.make(if (self.match('?')) .question_question else .question),
+            '?' => self.make(if (self.match('?'))
+                .question_question
+            else if (self.match('.'))
+                .question_dot
+            else if (self.match('['))
+                .question_bracket
+            else if (self.match('('))
+                .question_paren
+            else
+                .question),
             '!' => self.make(if (self.match('=')) .bang_equal else .bang),
             '=' => self.make(if (self.match('=')) .equal_equal else .equal),
             '>' => self.make(if (self.match('=')) .greater_equal else if (self.match('>')) .greater_greater else .greater),
@@ -172,7 +181,7 @@ pub const Scanner = struct {
         return false;
     }
 
-    fn make(self: Scanner, t: TokenType) Token {
+    fn make(self: *const Scanner, t: TokenType) Token {
         return .{
             .type = t,
             .lexeme = self.src[self.start..self.current],

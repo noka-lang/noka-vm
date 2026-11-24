@@ -45,6 +45,7 @@ pub fn disassembleInstruction(m: io.Handle, heap: *const Heap, chunk: *const Chu
         .in => simpleInstruction(m, "OP_IN", offset),
         .jump => jumpInstruction(m, "OP_JUMP", 1, chunk, offset),
         .jump_if_false => jumpInstruction(m, "OP_JUMP_IF_FALSE", 1, chunk, offset),
+        .jump_if_nil => jumpInstruction(m, "OP_JUMP_IF_NIL", 1, chunk, offset),
         .jump_if_not_nil => jumpInstruction(m, "OP_JUMP_IF_NOT_NIL", 1, chunk, offset),
         .jump_if_true => jumpInstruction(m, "OP_JUMP_IF_TRUE", 1, chunk, offset),
         .less => simpleInstruction(m, "OP_LESS", offset),

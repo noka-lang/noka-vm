@@ -583,6 +583,10 @@ const VM = struct {
 
                     if (cond.boolean == false) self.ip += offset;
                 },
+                .jump_if_nil => {
+                    const offset = self.readShort();
+                    if (self.peek(0) == .nil) self.ip += offset;
+                },
                 .jump_if_not_nil => {
                     const offset = self.readShort();
                     if (self.peek(0) != .nil) self.ip += offset;
@@ -1417,7 +1421,7 @@ test "assigning nil deletes a key" {
     try expectOutput("o : {a: 1, b: 2}\no[\"a\"] = nil\no.b = nil\no == {}", "true");
 }
 
-test "bad fields writes panic" {
+test "bad field writes panic" {
     try expectFailure("n : 5\nn.x = 1", .type, "field access expected object, got number");
     try expectFailure("a : [1]\na.x = 1", .type, "field access expected object, got array");
     try expectFailure("o : {}\no[1] = 2", .type, "object key expected string, got number");
@@ -1467,6 +1471,40 @@ test "growing an object collects garbage when the heap is full" {
 
 test "an object that keeps growing fills the heap" {
     try expectFailure("o : {}\nk : \"k\"\nwhile true\n  o[k] = 1\n  k = k + \"x\"\nend", .oom, "out of memory");
+}
+
+test "optional field access" {
+    try expectOutput("o : nil\no?.a", "nil");
+    try expectOutput("o : {a: 1}\no?.a", "1");
+    try expectOutput("o : {a: {b: 2}}\no?.a?.b", "2");
+    try expectOutput("o : {}\no?.a?.b", "nil");
+    try expectOutput("o : nil\no?.a.b.c", "nil");
+    try expectOutput("o : nil\no?.next", "nil");
+    try expectOutput("o : nil\n[o?.a, 1]", "[nil, 1]");
+    try expectOutput("o : nil\no?.a ?? \"none\"", "none");
+    try expectOutput("o : nil\no?.a == nil", "true");
+    try expectOutput("o : nil\no?.a?", "false");
+    try expectOutput("o : {a: 1}\no?.a?", "true");
+    try expectFailure("o : {}\no?.a.b", .type, "field access expected object, got nil");
+    try expectFailure("n : 5\nn?.a", .type, "field access expected object, got number");
+}
+
+test "optional index access" {
+    try expectOutput("a : nil\na?[1]", "nil");
+    try expectOutput("a : [10]\na?[1]", "10");
+    try expectOutput("o : {k: [1, 2]}\no?.k?[2]", "2");
+    try expectOutput("a : nil\na?[1][2]", "nil");
+    try expectOutput("a : [nil]\na?[1]?.x", "nil");
+    try expectOutput("a : nil\ni : 0\na?[i = 1]\ni", "0");
+    try expectOutput("a : [5]\no : nil\na[1 + (o?.x ?? 0)]", "5");
+    try expectOutput("a : [5]\no : nil\na[(o?.x ?? 0) + 1]", "5");
+}
+
+test "optional chains can't be assigned to" {
+    try expectFailure("o : {}\no?.a = 1", .compile, "at '=': invalid assignment target");
+    try expectFailure("o : {a: {}}\no?.a.b = 1", .compile, "at '=': invalid assignment target");
+    try expectFailure("a : [1]\na?[1] = 2", .compile, "at '=': invalid assignment target");
+    try expectFailure("o : {a: [1]}\no?.a[1] = 2", .compile, "at '=': invalid assignment target");
 }
 
 test "string 'in' operator" {
@@ -1653,6 +1691,8 @@ test "unimplemented syntax is a compile error" {
     try expectFailure("x : fn", .compile, "at 'fn': not supported (yet)");
     try expectFailure("this", .compile, "at 'this': not supported (yet)");
     try expectFailure("x : 1\nx(", .compile, "at '(': not supported (yet)");
+    try expectFailure("x : 1\nx?(", .compile, "at '?(': not supported (yet)");
+    try expectFailure("1 + != 2", .compile, "at '!=': expected expression");
 }
 
 test "local constants" {

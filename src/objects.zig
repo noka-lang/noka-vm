@@ -64,12 +64,13 @@ pub fn growBytes(heap: *const Heap, ref: Ref, key: Ref, value: Value) u32 {
 
 /// Gives `key` the value `value` in the object at `ref`.
 /// Removes the key when `value` is nil.
+/// The caller must have `growBytes` free.
 pub fn set(heap: *Heap, ref: Ref, key: Ref, value: Value) void {
     const pairs = entries(heap, ref);
     const at = find(heap, pairs, key) orelse {
         if (value == .nil) return;
 
-        // Room for the key means room for its value.
+        // An object's capacity is always even, so room for the key means room for its value.
         arrays.set(heap, ref, pairs.len, .{ .string = key });
         arrays.set(heap, ref, pairs.len + 1, value);
         return;

@@ -41,6 +41,7 @@ pub const OpCode = enum(u8) {
     // TODO: label
     jump,
     jump_if_false,
+    jump_if_nil,
     jump_if_not_nil,
     jump_if_true,
     // built-ins

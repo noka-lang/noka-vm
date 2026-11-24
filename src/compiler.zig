@@ -59,6 +59,9 @@ pub const Compiler = struct {
     stack_height: i16 = 0,
     loop: ?*Loop = null,
 
+    chain_jumps: [chain_jump_max]usize = undefined,
+    chain_jump_count: usize = 0,
+
     const ParseFn = *const fn (*Compiler) void;
     const ParseRule = struct {
         prefix: ?ParseFn = null,
@@ -82,6 +85,7 @@ pub const Compiler = struct {
     };
 
     const loop_stop_max = 16;
+    const chain_jump_max = 32;
 
     const case_branch_max = 32;
     const case_pattern_max = 16;
@@ -292,6 +296,7 @@ pub const Compiler = struct {
 
     fn parseFromPrevious(self: *Compiler, prec: Precedence) void {
         const can_assign = @backingInt(prec) <= @backingInt(Precedence.assignment);
+        const chain_start = self.chain_jump_count;
 
         const prefix_rule = getRule(self.previous.type).prefix orelse {
             self.errorAtPrevious("expected expression");
@@ -301,11 +306,22 @@ pub const Compiler = struct {
         prefix_rule(self);
 
         while (@backingInt(prec) <= @backingInt(getRule(self.current.type).precedence)) {
+            // An operator that isn't an access ends the chain.
+            if (getRule(self.current.type).precedence != .call) self.endChain(chain_start);
+
             self.advance();
             const infix_rule = getRule(self.previous.type).infix.?;
-            self.can_assign = can_assign;
+            // Can't assign to a chain with an optional access in it.
+            self.can_assign = can_assign and self.chain_jump_count == chain_start;
             infix_rule(self);
         }
+        self.endChain(chain_start);
+    }
+
+    /// Points the jumps out of the chain that started at `start here.
+    fn endChain(self: *Compiler, start: usize) void {
+        for (self.chain_jumps[start..self.chain_jump_count]) |jump| self.patchJump(jump);
+        self.chain_jump_count = start;
     }
 
     // ---- parse rules ---------------------------------------------------------------------------
@@ -558,11 +574,7 @@ pub const Compiler = struct {
     }
 
     fn dot(self: *Compiler) void {
-        if (!isName(self.current)) return self.errorAtCurrent("expected field name after '.'");
-        self.advance();
-
-        const key = self.internName(self.previous) orelse return;
-        const slot = self.chunk.addConstant(.{ .string = key }) orelse return;
+        const slot = self.fieldName() orelse return;
         if (self.can_assign and self.match(.equal)) {
             self.expression();
             self.emitOpWithIndex(.set_field, slot);
@@ -570,6 +582,18 @@ pub const Compiler = struct {
         }
 
         self.emitOpWithIndex(.get_field, slot);
+    }
+
+    /// Parses the field name after `.` or `?.` and returns its constant slot, or null after an error.
+    fn fieldName(self: *Compiler) ?u16 {
+        if (!isName(self.current)) {
+            self.errorAtCurrentFmt("expected field name after '{s}'", .{self.previous.lexeme});
+            return null;
+        }
+        self.advance();
+
+        const key = self.internName(self.previous) orelse return null;
+        return self.chunk.addConstant(.{ .string = key });
     }
 
     fn endBranch(self: *Compiler) void {
@@ -694,11 +718,24 @@ pub const Compiler = struct {
     }
 
     fn optionalDot(self: *Compiler) void {
-        self.unsupported();
+        self.skipChainIfNil();
+        const slot = self.fieldName() orelse return;
+        self.emitOpWithIndex(.get_field, slot);
     }
 
     fn optionalIndex(self: *Compiler) void {
-        self.unsupported();
+        self.skipChainIfNil();
+        self.expression();
+        self.consume(.bracket_right, "expected ']' after index");
+        self.emitOp(.get_index);
+    }
+
+    /// Emits a jump out of a chain, taken when the value being accessed is nil.
+    fn skipChainIfNil(self: *Compiler) void {
+        if (self.chain_jump_count == chain_jump_max) return self.errorAtPrevious("too many optional accesses in one chain");
+
+        self.chain_jumps[self.chain_jump_count] = self.emitJump(.jump_if_nil);
+        self.chain_jump_count += 1;
     }
 
     fn @"or"(self: *Compiler) void {
@@ -1085,7 +1122,7 @@ fn stackEffect(op: OpCode) i8 {
         .add, .band, .bor, .bxor, .divide, .equal, .exponent, .get_index, .greater, .in, .less, .modulo, .multiply, .set_field, .shift_left, .shift_right, .subtract => -1, // pop two, push one
         .bnot, .get_field, .negate, .not => 0, // pop one, push one
         .set_index => -2, // pop three, push one
-        .jump, .jump_if_false, .jump_if_not_nil, .jump_if_true, .loop, .set_global, .set_local => 0, // peek
+        .jump, .jump_if_false, .jump_if_nil, .jump_if_not_nil, .jump_if_true, .loop, .set_global, .set_local => 0, // peek
         .collapse => 0, // operand-dependent
         .@"return", _ => 0,
     };
