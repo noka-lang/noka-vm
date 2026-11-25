@@ -41,6 +41,8 @@ const Precedence = enum(u8) {
 const Mutability = globals.Mutability;
 
 const object_keys_max = 127;
+/// How many elements of an array literal go on the stack before they're moved into the array.
+const array_batch_max = 64;
 
 pub const Compiler = struct {
     scanner: Scanner,
@@ -59,6 +61,7 @@ pub const Compiler = struct {
     stack_height: i16 = 0,
     loop: ?*Loop = null,
 
+    /// Jumps out of the optional accesses in the chains being compiled, innermost chain last.
     chain_jumps: [chain_jump_max]usize = undefined,
     chain_jump_count: usize = 0,
 
@@ -318,7 +321,7 @@ pub const Compiler = struct {
         self.endChain(chain_start);
     }
 
-    /// Points the jumps out of the chain that started at `start here.
+    /// Points the jumps out of the chain that started at `start` here.
     fn endChain(self: *Compiler, start: usize) void {
         for (self.chain_jumps[start..self.chain_jump_count]) |jump| self.patchJump(jump);
         self.chain_jump_count = start;
@@ -340,16 +343,33 @@ pub const Compiler = struct {
     }
 
     fn array(self: *Compiler) void {
-        var count: usize = 0;
+        // The array is made at the first spread or full batch, and later elements are appended to it.
+        var made = false;
+        var count: u8 = 0;
         while (!self.check(.bracket_right) and !self.check(.eof)) {
+            const spread = self.match(.star);
+            if (spread or count == array_batch_max) {
+                self.emitElements(made, count);
+                made = true;
+                count = 0;
+            }
+
             self.expression();
-            count += 1;
+            if (spread) self.emitOp(.array_spread) else count += 1;
             if (!self.match(.comma)) break;
         }
         self.consume(.bracket_right, "expected ']' after array elements");
 
-        if (count > std.math.maxInt(u8)) return self.errorAtPrevious("too many elements in one array literal");
-        self.emitOpByte(.array, @intCast(count));
+        self.emitElements(made, count);
+    }
+
+    /// Emits the `count` elements on the stack as a new array, or appends them to the array below if it's `made`.
+    fn emitElements(self: *Compiler, made: bool, count: u8) void {
+        if (!made) {
+            self.emitOpByte(.array, count);
+        } else if (count > 0) {
+            self.emitOpByte(.array_append, count);
+        }
     }
 
     fn assign(self: *Compiler) void {
@@ -666,7 +686,16 @@ pub const Compiler = struct {
     fn object(self: *Compiler) void {
         var keys: [object_keys_max]Ref = undefined;
         var count: usize = 0;
+        var spread = false;
         while (!self.check(.curly_right) and !self.check(.eof)) {
+            if (self.match(.star)) {
+                if (count > 0 or spread) return self.errorAtPrevious("spread must come first in an object literal");
+                spread = true;
+                self.expression();
+                if (!self.match(.comma)) break;
+                continue;
+            }
+
             if (count == object_keys_max) return self.errorAtCurrent("too many keys in one object literal");
 
             const key = self.objectKey() orelse return;
@@ -690,7 +719,7 @@ pub const Compiler = struct {
         }
         self.consume(.curly_right, "expected '}' after object fields");
 
-        self.emitOpByte(.object, @intCast(count));
+        self.emitOpByte(if (spread) .object_spread else .object, @intCast(count));
     }
 
     fn objectKey(self: *Compiler) ?Ref {
@@ -1016,8 +1045,8 @@ pub const Compiler = struct {
     fn emitOpByte(self: *Compiler, op: OpCode, byte: u8) void {
         self.emitOp(op);
         self.emitByte(byte);
-        if (op == .collapse or op == .array) self.stack_height -= byte;
-        if (op == .object) self.stack_height -= 2 * @as(i16, byte);
+        if (op == .collapse or op == .array or op == .array_append) self.stack_height -= byte;
+        if (op == .object or op == .object_spread) self.stack_height -= 2 * @as(i16, byte);
     }
 
     fn emitByte(self: *Compiler, byte: u8) void {
@@ -1118,12 +1147,12 @@ fn isName(t: Token) bool {
 fn stackEffect(op: OpCode) i8 {
     return switch (op) {
         .array, .constant, .false, .get_builtin, .get_global, .get_local, .nil, .object, .true => 1, // push one
-        .define_const, .define_global, .pop, .print => -1, // pop one
+        .array_spread, .define_const, .define_global, .pop, .print => -1, // pop one
         .add, .band, .bor, .bxor, .divide, .equal, .exponent, .get_index, .greater, .in, .less, .modulo, .multiply, .set_field, .shift_left, .shift_right, .subtract => -1, // pop two, push one
         .bnot, .get_field, .negate, .not => 0, // pop one, push one
         .set_index => -2, // pop three, push one
         .jump, .jump_if_false, .jump_if_nil, .jump_if_not_nil, .jump_if_true, .loop, .set_global, .set_local => 0, // peek
-        .collapse => 0, // operand-dependent
+        .array_append, .collapse, .object_spread => 0, // operand-dependent
         .@"return", _ => 0,
     };
 }

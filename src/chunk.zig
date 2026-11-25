@@ -33,7 +33,10 @@ pub const OpCode = enum(u8) {
     shift_right,
     // arrays and objects
     array,
+    array_append,
+    array_spread,
     object,
+    object_spread,
     get_index,
     set_index,
     get_field,

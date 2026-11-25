@@ -60,10 +60,17 @@ pub fn writePosition(heap: *const Heap, ref: Ref, index: f64) WriteError!usize {
 
 /// Returns how many bytes `set` allocates to write at `at` (0 unless it appends to a full array).
 pub fn growBytes(heap: *const Heap, ref: Ref, at: usize) u32 {
-    const len: u32 = @intCast(items(heap, ref).len);
-    if (at < len or len < capacity(heap, ref)) return 0;
+    if (at < items(heap, ref).len) return 0;
 
-    return heap_mod.aligned(slotsSize(grownCapacity(len)));
+    return appendBytes(heap, ref, 1);
+}
+
+/// Returns how many bytes `append` allocates to add `n` values to the array at `ref`.
+pub fn appendBytes(heap: *const Heap, ref: Ref, n: u32) u32 {
+    const len: u32 = @intCast(items(heap, ref).len);
+    if (len + n <= capacity(heap, ref)) return 0;
+
+    return heap_mod.aligned(slotsSize(grownCapacity(len, n)));
 }
 
 /// Writes `value` at the 0-based `at`.
@@ -75,18 +82,29 @@ pub fn set(heap: *Heap, ref: Ref, at: usize, value: Value) void {
         return;
     }
 
-    if (values.len == capacity(heap, ref)) grow(heap, ref);
-    const slots = heap.object(heap_mod.Collection, ref).slots;
-    heap.object(heap_mod.Slots, slots).len += 1;
-    heap.slotValues(slots)[at] = value;
+    append(heap, ref, &.{value});
 }
 
-/// Moves the values of the array at `ref` to new slots with room for more.
-fn grow(heap: *Heap, ref: Ref) void {
+/// Adds `values` to the end of the array at `ref`.
+/// The caller must have `appendBytes` free.
+pub fn append(heap: *Heap, ref: Ref, values: []const Value) void {
+    if (values.len == 0) return;
+
+    const len: u32 = @intCast(items(heap, ref).len);
+    const n: u32 = @intCast(values.len);
+    if (len + n > capacity(heap, ref)) grow(heap, ref, grownCapacity(len, n));
+
+    const slots = heap.object(heap_mod.Collection, ref).slots;
+    heap.object(heap_mod.Slots, slots).len = len + n;
+    @memcpy(heap.slotValues(slots)[len..], values);
+}
+
+/// Moves the values of the array at `ref` to new slots with room for `room` values.
+fn grow(heap: *Heap, ref: Ref, room: u32) void {
     const old = items(heap, ref);
     const len: u32 = @intCast(old.len);
 
-    const slots = heap.alloc(.slots, slotsSize(grownCapacity(len))).?;
+    const slots = heap.alloc(.slots, slotsSize(room)).?;
     heap.object(heap_mod.Slots, slots).len = len;
     @memcpy(heap.slotValues(slots), old);
     heap.object(heap_mod.Collection, ref).slots = slots;
@@ -100,9 +118,9 @@ fn capacity(heap: *const Heap, ref: Ref) u32 {
     return (heap.header(slots).size - @sizeOf(heap_mod.Slots)) / @sizeOf(Value);
 }
 
-/// Returns how many values an array of `len` values has room for after it grows.
-fn grownCapacity(len: u32) u32 {
-    return @max(4, len * 2);
+/// Returns how many values an array of `len` values has room for after it grows to fit `n` more.
+fn grownCapacity(len: u32, n: u32) u32 {
+    return @max(4, len * 2, len + n);
 }
 
 /// Returns how many bytes a `Slots` object with room for `n` values takes, before alignment.

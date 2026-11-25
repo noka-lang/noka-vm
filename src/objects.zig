@@ -19,21 +19,34 @@ pub fn bytes(pairs: u32) u32 {
 /// Allocates an object holding each key and value in `pairs` whose value isn't nil.
 /// Returns null if it doesn't fit.
 pub fn alloc(heap: *Heap, pairs: []const Value) ?Ref {
-    const ref = arrays.alloc(heap, @intCast(pairs.len)) orelse return null;
-    heap.header(ref).kind = .object;
+    const ref = allocEmpty(heap, @intCast(pairs.len / 2)) orelse return null;
 
-    const stored = entries(heap, ref);
-    var len: u32 = 0;
     var i: usize = 0;
     while (i < pairs.len) : (i += 2) {
-        if (pairs[i + 1] == .nil) continue;
-        stored[len] = pairs[i];
-        stored[len + 1] = pairs[i + 1];
-        len += 2;
+        if (pairs[i + 1] != .nil) arrays.append(heap, ref, pairs[i..][0..2]);
     }
 
+    return ref;
+}
+
+/// Allocates a copy of the object at `source` with each key and value in `pairs` set on it.
+/// Returns null if it doesn't fit.
+pub fn spread(heap: *Heap, source: Ref, pairs: []const Value) ?Ref {
+    const ref = allocEmpty(heap, @intCast((entries(heap, source).len + pairs.len) / 2)) orelse return null;
+    arrays.append(heap, ref, entries(heap, source));
+
+    var i: usize = 0;
+    while (i < pairs.len) : (i += 2) set(heap, ref, pairs[i].string, pairs[i + 1]);
+    return ref;
+}
+
+/// Allocates an object with no keys and room for `pairs` of them, or returns null if it doesn't fit.
+fn allocEmpty(heap: *Heap, pairs: u32) ?Ref {
+    const ref = arrays.alloc(heap, pairs * 2) orelse return null;
+    heap.header(ref).kind = .object;
+
     const slots = heap.object(heap_mod.Collection, ref).slots;
-    if (slots != heap_mod.none) heap.object(heap_mod.Slots, slots).len = len;
+    if (slots != heap_mod.none) heap.object(heap_mod.Slots, slots).len = 0;
     return ref;
 }
 
@@ -59,7 +72,7 @@ pub fn growBytes(heap: *const Heap, ref: Ref, key: Ref, value: Value) u32 {
     const pairs = entries(heap, ref);
     if (value == .nil or find(heap, pairs, key) != null) return 0;
 
-    return arrays.growBytes(heap, ref, pairs.len);
+    return arrays.appendBytes(heap, ref, 2);
 }
 
 /// Gives `key` the value `value` in the object at `ref`.
@@ -70,9 +83,7 @@ pub fn set(heap: *Heap, ref: Ref, key: Ref, value: Value) void {
     const at = find(heap, pairs, key) orelse {
         if (value == .nil) return;
 
-        // An object's capacity is always even, so room for the key means room for its value.
-        arrays.set(heap, ref, pairs.len, .{ .string = key });
-        arrays.set(heap, ref, pairs.len + 1, value);
+        arrays.append(heap, ref, &.{ .{ .string = key }, value });
         return;
     };
 

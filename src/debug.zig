@@ -24,6 +24,8 @@ pub fn disassembleInstruction(m: io.Handle, heap: *const Heap, chunk: *const Chu
     return switch (op) {
         .add => simpleInstruction(m, "OP_ADD", offset),
         .array => byteInstruction(m, "OP_ARRAY", chunk, offset),
+        .array_append => byteInstruction(m, "OP_ARRAY_APPEND", chunk, offset),
+        .array_spread => simpleInstruction(m, "OP_ARRAY_SPREAD", offset),
         .band => simpleInstruction(m, "OP_BAND", offset),
         .bnot => simpleInstruction(m, "OP_BNOT", offset),
         .bor => simpleInstruction(m, "OP_BOR", offset),
@@ -56,6 +58,7 @@ pub fn disassembleInstruction(m: io.Handle, heap: *const Heap, chunk: *const Chu
         .nil => simpleInstruction(m, "OP_NIL", offset),
         .not => simpleInstruction(m, "OP_NOT", offset),
         .object => byteInstruction(m, "OP_OBJECT", chunk, offset),
+        .object_spread => byteInstruction(m, "OP_OBJECT_SPREAD", chunk, offset),
         .pop => simpleInstruction(m, "OP_POP", offset),
         .print => simpleInstruction(m, "OP_PRINT", offset),
         .@"return" => simpleInstruction(m, "OP_RETURN", offset),

@@ -465,6 +465,30 @@ const VM = struct {
                     self.sp -= n;
                     self.push(.{ .array = ref });
                 },
+                .array_append => {
+                    const n = self.readByte();
+                    const heap = &self.machine.heap;
+
+                    // Growing can collect, which moves the array and the values.
+                    const bytes = arrays.appendBytes(heap, self.peek(n).array, n);
+                    if (bytes > 0 and !self.reserve(bytes)) return self.runtimeError(.oom, "out of memory", .{});
+                    arrays.append(heap, self.peek(n).array, self.stack[self.sp - n .. self.sp]);
+                    self.sp -= n;
+                },
+                .array_spread => {
+                    const source = self.peek(0);
+                    if (source != .array) {
+                        return self.runtimeError(.type, "spread expected array, got {s}", .{source.typeName()});
+                    }
+                    const heap = &self.machine.heap;
+
+                    // Growing can collect, which moves both arrays.
+                    const n: u32 = @intCast(arrays.items(heap, source.array).len);
+                    const bytes = arrays.appendBytes(heap, self.peek(1).array, n);
+                    if (bytes > 0 and !self.reserve(bytes)) return self.runtimeError(.oom, "out of memory", .{});
+                    arrays.append(heap, self.peek(1).array, arrays.items(heap, self.peek(0).array));
+                    self.sp -= 1;
+                },
                 .object => {
                     const pairs = self.readByte();
                     if (!self.reserve(objects.bytes(pairs))) return self.runtimeError(.oom, "out of memory", .{});
@@ -472,6 +496,21 @@ const VM = struct {
                     const n = 2 * @as(usize, pairs);
                     const ref = objects.alloc(&self.machine.heap, self.stack[self.sp - n .. self.sp]).?;
                     self.sp -= n;
+                    self.push(.{ .object = ref });
+                },
+                .object_spread => {
+                    const pairs = self.readByte();
+                    const n = 2 * @as(usize, pairs);
+                    const source = self.peek(n);
+                    if (source != .object) {
+                        return self.runtimeError(.type, "spread expected object, got {s}", .{source.typeName()});
+                    }
+
+                    const total: u32 = @intCast(objects.entries(&self.machine.heap, source.object).len / 2 + pairs);
+                    if (!self.reserve(objects.bytes(total))) return self.runtimeError(.oom, "out of memory", .{});
+
+                    const ref = objects.spread(&self.machine.heap, self.peek(n).object, self.stack[self.sp - n .. self.sp]).?;
+                    self.sp -= n + 1;
                     self.push(.{ .object = ref });
                 },
                 .get_index => {
@@ -1064,20 +1103,14 @@ test "array literals" {
     try expectFailure("[,]", .compile, "at ',': expected expression");
 }
 
-test "an array literal holds up to 255 elements" {
-    var buf: [1024]u8 = undefined;
-
+test "an array literal can hold more than 255 elements" {
+    var buf: [4096]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try w.writeAll("[");
-    for (0..255) |_| try w.writeAll("1, ");
-    try w.writeAll("2][255]");
-    try expectFailure(w.buffered(), .compile, "at ']': too many elements in one array literal");
+    try w.writeAll("a : [");
+    for (1..301) |i| try w.print("{d}, ", .{i});
+    try w.writeAll("]\n[a[1], a[64], a[65], a[300], a[301]]");
 
-    w = .fixed(&buf);
-    try w.writeAll("[");
-    for (0..254) |_| try w.writeAll("1, ");
-    try w.writeAll("2][255]");
-    try expectOutput(w.buffered(), "2");
+    try expectOutput(w.buffered(), "[1, 64, 65, 300, nil]");
 }
 
 test "strings inside arrays print quoted and escaped" {
@@ -1505,6 +1538,71 @@ test "optional chains can't be assigned to" {
     try expectFailure("o : {a: {}}\no?.a.b = 1", .compile, "at '=': invalid assignment target");
     try expectFailure("a : [1]\na?[1] = 2", .compile, "at '=': invalid assignment target");
     try expectFailure("o : {a: [1]}\no?.a[1] = 2", .compile, "at '=': invalid assignment target");
+}
+
+test "array spread" {
+    try expectOutput("a : [1, 2]\n[*a, 3, 4]", "[1, 2, 3, 4]");
+    try expectOutput("a : [1, 2]\n[0, *a, *a, 5]", "[0, 1, 2, 1, 2, 5]");
+    try expectOutput("a : [1, 2]\n[0, *a]", "[0, 1, 2]");
+    try expectOutput("a : [1]\n[*a, *a, *a]", "[1, 1, 1]");
+    try expectOutput("[*[]]", "[]");
+    try expectOutput("[*[], 1]", "[1]");
+    try expectOutput("a : [1, 2]\n[*a] == a", "true");
+    try expectOutput("a : [1, 2]\nb : [*a]\nb[1] = 9\na", "[1, 2]");
+    try expectFailure("[*5]", .type, "spread expected array, got number");
+    try expectFailure("[1, *{}]", .type, "spread expected array, got object");
+}
+
+test "array spread after more than 64 elements" {
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.writeAll("a : [\"x\", \"y\"]\nb : [");
+    for (1..71) |i| try w.print("{d}, ", .{i});
+    try w.writeAll("*a, 71]\n[b[64], b[65], b[70], b[71], b[72], b[73]]");
+
+    try expectOutput(w.buffered(), "[64, 65, 70, \"x\", \"y\", 71]");
+}
+
+test "object spread" {
+    try expectOutput("p : {name: \"noka\", hp: 100, mp: 50}\n{*p, hp: 50}", "{name: \"noka\", hp: 50, mp: 50}");
+    try expectOutput("p : {a: 1}\n{*p}", "{a: 1}");
+    try expectOutput("p : {a: 1}\n{*p,}", "{a: 1}");
+    try expectOutput("p : {a: 1}\n{*p, b: 2, c: 3}", "{a: 1, b: 2, c: 3}");
+    try expectOutput("p : {a: 1, b: 2}\n{*p, a: nil}", "{b: 2}");
+    try expectOutput("{*{}}", "{}");
+    try expectOutput("p : {a: 1}\nc : {*p}\nc.a = 2\np", "{a: 1}");
+    try expectFailure("{*5}", .type, "spread expected object, got number");
+    try expectFailure("{*[1]}", .type, "spread expected object, got array");
+    try expectFailure("b : {}\n{a: 1, *b}", .compile, "at '*': spread must come first in an object literal");
+    try expectFailure("b : {}\n{*b, *b}", .compile, "at '*': spread must come first in an object literal");
+    try expectFailure("b : {}\n{*b, a: 1, a: 2}", .compile, "at 'a': duplicate key 'a'");
+}
+
+test "spreading can move the values being spread" {
+    // `junk` dies just before the copy, without another allocation that would collect it first.
+    try expectOutput("junk : [1]\na : [\"a\" + \"b\"]\n[*((junk = nil) ?? a), *a]", "[\"ab\", \"ab\"]");
+    try expectOutput("junk : [1]\nv : \"a\" + \"b\"\n[*[], (junk = nil) ?? v]", "[\"ab\"]");
+    try expectOutput("junk : [1]\np : {s: \"a\" + \"b\"}\n{*((junk = nil) ?? p), t: 1}", "{s: \"ab\", t: 1}");
+}
+
+test "a long array literal collects garbage when the heap is full" {
+    // The last element doubles `s`, so appending it to the array only fits once the previous `s` is collected.
+    var source: [40 * 1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&source);
+    try w.writeAll("pad : \"");
+    for (0..64 * 1024 - 35000) |_| try w.writeByte('x');
+    try w.writeAll("\"\ns : \"ab\"\n");
+    for (0..14) |_| try w.writeAll("s = s + s\n");
+    try w.writeAll("a : [");
+    for (0..64) |_| try w.writeAll("1, ");
+    try w.writeAll("(s = s + s) == nil]\na[65]");
+
+    try expectOutput(w.buffered(), "false");
+}
+
+test "spreads that stay reachable fill the heap" {
+    try expectFailure("a : [1]\nwhile true\n  a = [*a, *a]\nend", .oom, "out of memory");
+    try expectFailure("o : {}\nk : \"k\"\nwhile true\n  o = {*o}\n  o[k] = 1\n  k = k + \"x\"\nend", .oom, "out of memory");
 }
 
 test "string 'in' operator" {
