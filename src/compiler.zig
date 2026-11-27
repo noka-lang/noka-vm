@@ -261,20 +261,48 @@ pub const Compiler = struct {
     }
 
     fn arrayPattern(self: *Compiler, d: *Destructure) void {
+        const after = self.countAfterRest();
         const source: u8 = @intCast(self.stack_height - 1);
         // The minimum length is patched in once every element is known.
         self.emitOpByte(.check_array, 0);
         const min_at = self.chunk.code_count - 1;
         self.bindValue(d, null);
 
+        var min: u8 = 0;
         var count: u8 = 0;
+        // How many elements come before the rest, once there is one.
+        var before: ?u8 = null;
         while (!self.check(.bracket_right) and !self.check(.eof)) {
+            if (self.match(.star)) {
+                if (before != null) return self.errorAtPrevious("only one rest element per pattern");
+                before = count;
+
+                self.consume(.identifier, "expected name after '*'");
+                const name = self.previous;
+                self.emitOpByte(.get_local, source);
+                self.emitOpByte(.array_rest, count);
+                self.emitByte(after);
+                self.bindValue(d, name);
+                if (!self.match(.comma)) break;
+                continue;
+            }
+
             if (count == std.math.maxInt(u8)) return self.errorAtCurrent("too many elements in one pattern");
             count += 1;
 
+            // Elements after the rest count back from the end, so they need the length to be at
+            // least everything around the rest.
+            var at: f64 = @floatFromInt(count);
+            var needs: u8 = count;
+            if (before) |b| {
+                at = -@as(f64, @floatFromInt(after - (count - b) + 1));
+                needs = b + after;
+            }
+            min = needs;
+
             if (!self.match(.underscore)) {
                 self.emitOpByte(.get_local, source);
-                self.emitConstant(.{ .number = @floatFromInt(count) });
+                self.emitConstant(.{ .number = at });
                 self.emitOp(.get_index);
                 self.patternTarget(d);
             }
@@ -282,7 +310,36 @@ pub const Compiler = struct {
             if (!self.match(.comma)) break;
         }
         self.consume(.bracket_right, "expected ']' after pattern");
-        self.chunk.code[min_at] = count;
+
+        self.chunk.code[min_at] = min;
+    }
+
+    /// Counts the elements after the rest in the array pattern at `current`, or 0 if it has no rest.
+    fn countAfterRest(self: *Compiler) u8 {
+        const start = self.save();
+        defer self.restore(start);
+
+        var after: ?u8 = null;
+        var depth: usize = 0;
+        var starts_element = true;
+        while (!self.check(.eof)) : (self.advance()) {
+            if (depth == 0 and starts_element and !self.check(.bracket_right)) {
+                if (after) |n| {
+                    after = n +| 1;
+                } else if (self.check(.star)) {
+                    after = 0;
+                }
+            }
+
+            starts_element = depth == 0 and self.check(.comma);
+            if (opensBracket(self.current.type)) depth += 1;
+            if (closesBracket(self.current.type)) {
+                if (depth == 0) break;
+                depth -= 1;
+            }
+        }
+
+        return after orelse 0;
     }
 
     /// Binds the value on top of the stack to the name at `current`.
@@ -1305,7 +1362,7 @@ fn stackEffect(op: OpCode) i8 {
         .array, .constant, .false, .get_builtin, .get_global, .get_local, .nil, .object, .true => 1, // push one
         .array_spread, .define_const, .define_global, .pop, .print => -1, // pop one
         .add, .band, .bor, .bxor, .divide, .equal, .exponent, .get_index, .greater, .in, .less, .modulo, .multiply, .set_field, .shift_left, .shift_right, .subtract => -1, // pop two, push one
-        .bnot, .get_field, .negate, .not => 0, // pop one, push one
+        .array_rest, .bnot, .get_field, .negate, .not => 0, // pop one, push one
         .set_index => -2, // pop three, push one
         .check_array, .jump, .jump_if_false, .jump_if_nil, .jump_if_not_nil, .jump_if_true, .loop, .set_global, .set_local => 0, // peek
         .array_append, .collapse, .object_spread => 0, // operand-dependent

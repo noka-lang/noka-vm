@@ -607,6 +607,21 @@ const VM = struct {
                         return self.runtimeError(.index, "array pattern expected at least {d} elements, got {d}", .{ min, len });
                     }
                 },
+                .array_rest => {
+                    const before = self.readByte();
+                    const after = self.readByte();
+                    const heap = &self.machine.heap;
+
+                    const len = arrays.items(heap, self.peek(0).array).len;
+                    const n: u32 = @intCast(len -| before -| after);
+                    if (!self.reserve(arrays.bytes(n))) return self.runtimeError(.oom, "out of memory", .{});
+
+                    // Reserving can collect, which moves the source.
+                    const ref = arrays.alloc(heap, n).?;
+                    if (n > 0) @memcpy(arrays.items(heap, ref), arrays.items(heap, self.peek(0).array)[before..][0..n]);
+                    self.sp -= 1;
+                    self.push(.{ .array = ref });
+                },
                 .bnot => {
                     const v = self.pop();
 
@@ -1639,6 +1654,26 @@ test "array destructuring panics on short or wrong sources" {
     try expectFailure("[a, _] : [1]", .index, "array pattern expected at least 2 elements, got 1");
     try expectFailure("[a] : 5", .type, "array pattern expected array, got number");
     try expectFailure("[a] : {a: 1}", .type, "array pattern expected array, got object");
+}
+
+test "array rest" {
+    try expectOutput("[first, *rest] : [1, 2, 3, 4, 5]\n[first, rest]", "[1, [2, 3, 4, 5]]");
+    try expectOutput("[*front, last] : [1, 2, 3]\n[front, last]", "[[1, 2], 3]");
+    try expectOutput("[a, *mid, y, z] : [1, 2, 3, 4, 5]\n[a, mid, y, z]", "[1, [2, 3], 4, 5]");
+    try expectOutput("[a, *mid, z] : [1, 2]\n[a, mid, z]", "[1, [], 2]");
+    try expectOutput("[*all] : [1, 2]\nall", "[1, 2]");
+    try expectOutput("[*all] : []\nall", "[]");
+    try expectOutput("[_, *r, _] : [1, 2, 3]\nr", "[2]");
+    try expectOutput("src : [1, 2]\n[*copy] : src\ncopy[1] = 9\nsrc", "[1, 2]");
+    try expectOutput("do\n[a, *r] : [1, 2]\nr\nend", "[2]");
+    try expectFailure("[a, *mid, z] : [1]", .index, "array pattern expected at least 2 elements, got 1");
+    try expectFailure("[*a, *b] : [1]", .compile, "at '*': only one rest element per pattern");
+    try expectFailure("[*1] : [1]", .compile, "at '1': expected name after '*'");
+}
+
+test "a rest can move the array it copies from" {
+    // `junk` dies just before the copy, without another allocation, that would collect it first.
+    try expectOutput("junk : [1]\na : [1, \"a\" + \"b\"]\n[_, *r] : (junk = nil) ?? a\nr", "[\"ab\"]");
 }
 
 test "a bracket at the start of a statement is still a literal without ':', '#', or '='" {
