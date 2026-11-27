@@ -87,6 +87,21 @@ pub const Compiler = struct {
         stop_count: usize = 0,
     };
 
+    /// A position in the source to come back to.
+    const Position = struct {
+        scanner: Scanner,
+        current: Token,
+        previous: Token,
+    };
+
+    /// The values a destructuring statement has pushed so far, and how it binds their names.
+    const Destructure = struct {
+        mut: ?Mutability,
+        /// The name of each value pushed, bottom first. Sources have none.
+        names: [std.math.maxInt(u8)]?Token = undefined,
+        count: u8 = 0,
+    };
+
     const loop_stop_max = 16;
     const chain_jump_max = 32;
 
@@ -133,6 +148,8 @@ pub const Compiler = struct {
             }
         }
 
+        if (self.isDestructuring()) return self.destructuring();
+
         self.statement();
     }
 
@@ -178,19 +195,9 @@ pub const Compiler = struct {
         self.advance(); // consume ':' or '#'
 
         if (self.scope_depth == 0) {
-            if (builtins.find(name.lexeme) != null) {
-                self.errorAtFmt(name, "'{s}' is a built-in", .{name.lexeme});
-                return;
-            }
-
-            const global = self.globalSlot(name);
             self.expression();
             self.endStatement();
-
-            if (global) |slot| self.emitOpWithIndex(switch (mut) {
-                .mutable => .define_global,
-                .constant => .define_const,
-            }, slot);
+            self.defineGlobal(name, mut);
         } else {
             self.expression();
             self.endStatement();
@@ -198,6 +205,114 @@ pub const Compiler = struct {
         }
 
         self.emitOp(.nil);
+    }
+
+    /// Pops the value on top of the stack into a new global.
+    fn defineGlobal(self: *Compiler, name: Token, mut: Mutability) void {
+        if (builtins.find(name.lexeme) != null) return self.errorAtFmt(name, "'{s}' is a built-in", .{name.lexeme});
+
+        const global = self.globalSlot(name) orelse return;
+        self.emitOpWithIndex(switch (mut) {
+            .mutable => .define_global,
+            .constant => .define_const,
+        }, global);
+    }
+
+    /// Whether `current` starts a destructuring pattern: a `[` or `{` whose matching bracket is
+    /// followed by `:`, `#`, or `=`.
+    fn isDestructuring(self: *Compiler) bool {
+        if (!self.check(.bracket_left) and !self.check(.curly_left)) return false;
+
+        const start = self.save();
+        defer self.restore(start);
+        self.skipBrackets();
+        return self.check(.colon) or self.check(.pound) or self.check(.equal);
+    }
+
+    fn destructuring(self: *Compiler) void {
+        // The source is written after the pattern, but has to run first.
+        // Skip the pattern, compile the source, then come back for the pattern.
+        const pattern_start = self.save();
+        self.skipBrackets();
+
+        var d = Destructure{ .mut = switch (self.current.type) {
+            .colon => .mutable,
+            .pound => .constant,
+            else => return self.unsupported(),
+        } };
+        self.advance();
+        self.expression();
+        const statement_end = self.save();
+
+        self.restore(pattern_start);
+        self.pattern(&d);
+        self.restore(statement_end);
+        self.endStatement();
+
+        self.finishDestructure(&d);
+        self.emitOp(.nil);
+    }
+
+    /// Takes apart the value on top of the stack with the pattern at `current`.
+    fn pattern(self: *Compiler, d: *Destructure) void {
+        if (self.match(.bracket_left)) return self.arrayPattern(d);
+        if (self.match(.curly_left)) return self.unsupported();
+        self.errorAtCurrent("expected '[' or '{' to start a pattern");
+    }
+
+    fn arrayPattern(self: *Compiler, d: *Destructure) void {
+        const source: u8 = @intCast(self.stack_height - 1);
+        self.bindValue(d, null);
+
+        var count: u8 = 0;
+        while (!self.check(.bracket_right) and !self.check(.eof)) {
+            if (count == std.math.maxInt(u8)) return self.errorAtCurrent("too many elements in one pattern");
+            count += 1;
+
+            self.emitOpByte(.get_local, source);
+            self.emitConstant(.{ .number = @floatFromInt(count) });
+            self.emitOp(.get_index);
+            self.patternTarget(d);
+
+            if (!self.match(.comma)) break;
+        }
+        self.consume(.bracket_right, "expected ']' after pattern");
+    }
+
+    /// Binds the value on top of the stack to the name at `current`.
+    fn patternTarget(self: *Compiler, d: *Destructure) void {
+        self.consume(.identifier, "expected name or pattern");
+        self.bindValue(d, self.previous);
+    }
+
+    /// Records the value on top of the stack as one the pattern binds to `name`, or as a source
+    /// when `name` is null.
+    fn bindValue(self: *Compiler, d: *Destructure, name: ?Token) void {
+        if (d.count == d.names.len) return self.errorAtPrevious("too many values in one pattern");
+        d.names[d.count] = name;
+        d.count += 1;
+
+        // A local is declared as soon as its value is pushed, and its value stays there.
+        const mut = d.mut orelse return;
+        if (self.scope_depth == 0) return;
+        if (name) |n| self.declareLocal(n, mut) else _ = self.declareSynthetic();
+    }
+
+    /// Binds the names of the values the pattern pushed, then pops them, unless they're locals
+    /// that stay on the stack.
+    fn finishDestructure(self: *Compiler, d: *const Destructure) void {
+        if (d.mut != null and self.scope_depth > 0) return;
+
+        // Top of the stack first.
+        var i = d.count;
+        while (i > 0) {
+            i -= 1;
+            const name = d.names[i] orelse {
+                self.emitOp(.pop);
+                continue;
+            };
+            self.defineGlobal(name, d.mut.?);
+        }
     }
 
     fn statement(self: *Compiler) void {
@@ -1033,6 +1148,27 @@ pub const Compiler = struct {
         self.errorAtCurrent(msg);
     }
 
+    fn save(self: *Compiler) Position {
+        return .{ .scanner = self.scanner, .current = self.current, .previous = self.previous };
+    }
+
+    fn restore(self: *Compiler, position: Position) void {
+        self.scanner = position.scanner;
+        self.current = position.current;
+        self.previous = position.previous;
+    }
+
+    /// Advances past the bracket that opens at `current` and everything up to its match.
+    fn skipBrackets(self: *Compiler) void {
+        var depth: usize = 0;
+        while (!self.check(.eof)) {
+            if (opensBracket(self.current.type)) depth += 1;
+            if (closesBracket(self.current.type)) depth -= 1;
+            self.advance();
+            if (depth == 0) return;
+        }
+    }
+
     // ---- emit helpers --------------------------------------------------------------------------
 
     fn emitOp(self: *Compiler, op: OpCode) void {
@@ -1142,6 +1278,20 @@ pub const Compiler = struct {
 
 fn isName(t: Token) bool {
     return t.type == .identifier or scanner_mod.keywords.has(t.lexeme);
+}
+
+fn opensBracket(t: TokenType) bool {
+    return switch (t) {
+        .bracket_left, .curly_left, .paren_left, .question_bracket, .question_paren => true,
+        else => false,
+    };
+}
+
+fn closesBracket(t: TokenType) bool {
+    return switch (t) {
+        .bracket_right, .curly_right, .paren_right => true,
+        else => false,
+    };
 }
 
 fn stackEffect(op: OpCode) i8 {

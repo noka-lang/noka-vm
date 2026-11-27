@@ -1605,6 +1605,30 @@ test "spreads that stay reachable fill the heap" {
     try expectFailure("o : {}\nk : \"k\"\nwhile true\n  o = {*o}\n  o[k] = 1\n  k = k + \"x\"\nend", .oom, "out of memory");
 }
 
+test "array destructuring" {
+    try expectOutput("[x, y] : [10, 20]\n[y, x]", "[20, 10]");
+    try expectOutput("do\n[x, y] : [10, 20]\n[y, x]\nend", "[20, 10]");
+    try expectOutput("[a] : [1, 2, 3]\na", "1");
+    try expectOutput("[a, b] : [1, nil]\nb", "nil");
+    try expectOutput("[] : [1]\n1", "1");
+    try expectOutput("[a, b,] : [1, 2]\nb", "2");
+    try expectOutput("[a, b] # [1, 2]\na + b", "3");
+    try expectFailure("[a, b] # [1, 2]\na = 3", .frozen, "'a' is constant and cannot be reassigned");
+    try expectFailure("do\n[a] # [1]\na = 2\nend", .compile, "at 'a': 'a' is constant and cannot be reassigned");
+    try expectFailure("do\n[a, a] : [1, 2]\nend", .compile, "at 'a': 'a' has already been declared");
+    try expectFailure("[dt] : [1]", .compile, "at 'dt': 'dt' is a built-in");
+    try expectFailure("[a b] : [1]", .compile, "at 'b': expected ']' after pattern");
+    try expectFailure("[1] : [1]", .compile, "at '1': expected name or pattern");
+}
+
+test "a bracket at the start of a statement is sill a literal without ':', '#', or '='" {
+    try expectOutput("[1, 2]", "[1, 2]");
+    try expectOutput("{a: 1}", "{a: 1}");
+    try expectOutput("a : [1]\n[a][1] = 5\na", "[1]");
+    try expectOutput("[1] == [1]", "true");
+    try expectOutput("{a: [1]}.a", "[1]");
+}
+
 test "string 'in' operator" {
     try expectOutput("\"ok\" in \"it is ok\"", "true");
     try expectOutput("\"no\" in \"it is ok\"", "false");
