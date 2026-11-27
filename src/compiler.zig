@@ -262,6 +262,9 @@ pub const Compiler = struct {
 
     fn arrayPattern(self: *Compiler, d: *Destructure) void {
         const source: u8 = @intCast(self.stack_height - 1);
+        // The minimum length is patched in once every element is known.
+        self.emitOpByte(.check_array, 0);
+        const min_at = self.chunk.code_count - 1;
         self.bindValue(d, null);
 
         var count: u8 = 0;
@@ -269,14 +272,17 @@ pub const Compiler = struct {
             if (count == std.math.maxInt(u8)) return self.errorAtCurrent("too many elements in one pattern");
             count += 1;
 
-            self.emitOpByte(.get_local, source);
-            self.emitConstant(.{ .number = @floatFromInt(count) });
-            self.emitOp(.get_index);
-            self.patternTarget(d);
+            if (!self.match(.underscore)) {
+                self.emitOpByte(.get_local, source);
+                self.emitConstant(.{ .number = @floatFromInt(count) });
+                self.emitOp(.get_index);
+                self.patternTarget(d);
+            }
 
             if (!self.match(.comma)) break;
         }
         self.consume(.bracket_right, "expected ']' after pattern");
+        self.chunk.code[min_at] = count;
     }
 
     /// Binds the value on top of the stack to the name at `current`.
@@ -1301,7 +1307,7 @@ fn stackEffect(op: OpCode) i8 {
         .add, .band, .bor, .bxor, .divide, .equal, .exponent, .get_index, .greater, .in, .less, .modulo, .multiply, .set_field, .shift_left, .shift_right, .subtract => -1, // pop two, push one
         .bnot, .get_field, .negate, .not => 0, // pop one, push one
         .set_index => -2, // pop three, push one
-        .jump, .jump_if_false, .jump_if_nil, .jump_if_not_nil, .jump_if_true, .loop, .set_global, .set_local => 0, // peek
+        .check_array, .jump, .jump_if_false, .jump_if_nil, .jump_if_not_nil, .jump_if_true, .loop, .set_global, .set_local => 0, // peek
         .array_append, .collapse, .object_spread => 0, // operand-dependent
         .@"return", _ => 0,
     };

@@ -595,6 +595,18 @@ const VM = struct {
                     self.sp -= 1;
                     self.push(value);
                 },
+                .check_array => {
+                    const min = self.readByte();
+                    const source = self.peek(0);
+
+                    if (source != .array) {
+                        return self.runtimeError(.type, "array pattern expected array, got {s}", .{source.typeName()});
+                    }
+                    const len = arrays.items(&self.machine.heap, source.array).len;
+                    if (len < min) {
+                        return self.runtimeError(.index, "array pattern expected at least {d} elements, got {d}", .{ min, len });
+                    }
+                },
                 .bnot => {
                     const v = self.pop();
 
@@ -1610,6 +1622,7 @@ test "array destructuring" {
     try expectOutput("do\n[x, y] : [10, 20]\n[y, x]\nend", "[20, 10]");
     try expectOutput("[a] : [1, 2, 3]\na", "1");
     try expectOutput("[a, b] : [1, nil]\nb", "nil");
+    try expectOutput("[_, y] : [1, 2]\ny", "2");
     try expectOutput("[] : [1]\n1", "1");
     try expectOutput("[a, b,] : [1, 2]\nb", "2");
     try expectOutput("[a, b] # [1, 2]\na + b", "3");
@@ -1621,7 +1634,14 @@ test "array destructuring" {
     try expectFailure("[1] : [1]", .compile, "at '1': expected name or pattern");
 }
 
-test "a bracket at the start of a statement is sill a literal without ':', '#', or '='" {
+test "array destructuring panics on short or wrong sources" {
+    try expectFailure("[a, b] : [1]", .index, "array pattern expected at least 2 elements, got 1");
+    try expectFailure("[a, _] : [1]", .index, "array pattern expected at least 2 elements, got 1");
+    try expectFailure("[a] : 5", .type, "array pattern expected array, got number");
+    try expectFailure("[a] : {a: 1}", .type, "array pattern expected array, got object");
+}
+
+test "a bracket at the start of a statement is still a literal without ':', '#', or '='" {
     try expectOutput("[1, 2]", "[1, 2]");
     try expectOutput("{a: 1}", "{a: 1}");
     try expectOutput("a : [1]\n[a][1] = 5\na", "[1]");
