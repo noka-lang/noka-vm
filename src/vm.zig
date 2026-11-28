@@ -622,6 +622,29 @@ const VM = struct {
                     self.sp -= 1;
                     self.push(.{ .array = ref });
                 },
+                .check_object => {
+                    const source = self.peek(0);
+                    if (source != .object) {
+                        return self.runtimeError(.type, "object pattern expected object, got {s}", .{source.typeName()});
+                    }
+                },
+                .check_key => {
+                    const key = self.readConstant().string;
+                    if (self.peek(0) == .nil) {
+                        return self.runtimeError(.index, "missing key '{s}'", .{strings.bytes(&self.machine.heap, key)});
+                    }
+                },
+                .object_rest => {
+                    const n = self.readByte();
+                    const heap = &self.machine.heap;
+
+                    const pairs: u32 = @intCast(objects.entries(heap, self.peek(n).object).len / 2);
+                    if (!self.reserve(objects.bytes(pairs))) return self.runtimeError(.oom, "out of memory", .{});
+
+                    const ref = objects.without(heap, self.peek(n).object, self.stack[self.sp - n .. self.sp]).?;
+                    self.sp -= n + 1;
+                    self.push(.{ .object = ref });
+                },
                 .bnot => {
                     const v = self.pop();
 
@@ -1672,8 +1695,38 @@ test "array rest" {
 }
 
 test "a rest can move the array it copies from" {
-    // `junk` dies just before the copy, without another allocation, that would collect it first.
+    // `junk` dies just before the copy, without another allocation that would collect it first.
     try expectOutput("junk : [1]\na : [1, \"a\" + \"b\"]\n[_, *r] : (junk = nil) ?? a\nr", "[\"ab\"]");
+}
+
+test "object destructuring" {
+    try expectOutput("info : {name: \"noka\", ver: 2, id: 5}\n{name, ver} : info\n[name, ver]", "[\"noka\", 2]");
+    try expectOutput("{name: who} : {name: \"noka\"}\nwho", "noka");
+    try expectOutput("{next: n, end: e} : {next: 1, end: 2}\n[n, e]", "[1, 2]");
+    try expectOutput("do\n{a, b} # {a: 1, b: 2}\na + b\nend", "3");
+    try expectOutput("{} : {a: 1}\n1", "1");
+    try expectFailure("{a} : {b: 1}", .index, "missing key 'a'");
+    try expectFailure("{a} : {a: nil}", .index, "missing key 'a'");
+    try expectFailure("{a: x} : {}", .index, "missing key 'a'");
+    try expectFailure("{a} : [1]", .type, "object pattern expected object, got array");
+    try expectFailure("{} : nil", .type, "object pattern expected object, got nil");
+    try expectFailure("{next} : {next: 1}", .compile, "at '}': expected ':' after keyword key 'next'");
+    try expectFailure("{a, a: b} : {a: 1}", .compile, "at 'a': duplicate key 'a'");
+    try expectFailure("{\"a\"} : {a: 1}", .compile, "at '\"a\"': expected key");
+}
+
+test "object rest" {
+    try expectOutput("{name, *rest} : {name: \"noka\", ver: 2, id: 5}\nrest", "{ver: 2, id: 5}");
+    try expectOutput("{*rest, id} : {name: \"noka\", ver: 2, id: 5}\n[rest, id]", "[{name: \"noka\", ver: 2}, 5]");
+    try expectOutput("{*all} : {a: 1}\nall", "{a: 1}");
+    try expectOutput("{*none} : {}\nnone", "{}");
+    try expectOutput("src : {a: 1}\n{*copy} : src\ncopy.a = 9\nsrc", "{a: 1}");
+    try expectFailure("{*a, *b} : {}", .compile, "at '*': only one rest element per pattern");
+}
+
+test "an object rest can move the object it copies from" {
+    // `junk` dies just before the copy, without another allocation that would collect it first.
+    try expectOutput("junk : [1]\no : {a: 1, s: \"a\" + \"b\"}\n{a, *r} : (junk = nil) ?? o\nr", "{s: \"ab\"}");
 }
 
 test "a bracket at the start of a statement is still a literal without ':', '#', or '='" {

@@ -256,7 +256,7 @@ pub const Compiler = struct {
     /// Takes apart the value on top of the stack with the pattern at `current`.
     fn pattern(self: *Compiler, d: *Destructure) void {
         if (self.match(.bracket_left)) return self.arrayPattern(d);
-        if (self.match(.curly_left)) return self.unsupported();
+        if (self.match(.curly_left)) return self.objectPattern(d);
         self.errorAtCurrent("expected '[' or '{' to start a pattern");
     }
 
@@ -340,6 +340,62 @@ pub const Compiler = struct {
         }
 
         return after orelse 0;
+    }
+
+    fn objectPattern(self: *Compiler, d: *Destructure) void {
+        const source: u8 = @intCast(self.stack_height - 1);
+        self.emitOp(.check_object);
+        self.bindValue(d, null);
+
+        var keys: [object_keys_max]Ref = undefined;
+        var count: usize = 0;
+        var rest: ?Token = null;
+        while (!self.check(.curly_right) and !self.check(.eof)) {
+            if (self.match(.star)) {
+                if (rest != null) return self.errorAtPrevious("only one rest element per pattern");
+                self.consume(.identifier, "expected name after '*'");
+                rest = self.previous;
+                if (!self.match(.comma)) break;
+                continue;
+            }
+
+            if (count == object_keys_max) return self.errorAtCurrent("too many keys in one pattern");
+            if (!isName(self.current)) return self.errorAtCurrent("expected key");
+            self.advance();
+
+            const name = self.previous;
+            const key = self.internName(name) orelse return;
+            if (std.mem.indexOfScalar(Ref, keys[0..count], key) != null) {
+                return self.errorAtPreviousFmt("duplicate key '{s}'", .{name.lexeme});
+            }
+            keys[count] = key;
+            count += 1;
+
+            const slot = self.chunk.addConstant(.{ .string = key }) orelse return;
+            self.emitOpByte(.get_local, source);
+            self.emitOpWithIndex(.get_field, slot);
+            self.emitOpWithIndex(.check_key, slot);
+
+            if (self.match(.colon)) {
+                self.patternTarget(d);
+            } else if (name.type == .identifier) {
+                // Shorthand: `{name}` = `{name: name}`.
+                self.bindValue(d, name);
+            } else {
+                return self.errorAtCurrentFmt("expected ':' after keyword key '{s}'", .{name.lexeme});
+            }
+
+            if (!self.match(.comma)) break;
+        }
+        self.consume(.curly_right, "expected '}' after pattern");
+
+        // The rest can be written anywhere, but every pattern needs to name a key.
+        if (rest) |name| {
+            self.emitOpByte(.get_local, source);
+            for (keys[0..count]) |key| self.emitConstant(.{ .string = key });
+            self.emitOpByte(.object_rest, @intCast(count));
+            self.bindValue(d, name);
+        }
     }
 
     /// Binds the value on top of the stack to the name at `current`.
@@ -1244,8 +1300,11 @@ pub const Compiler = struct {
     fn emitOpByte(self: *Compiler, op: OpCode, byte: u8) void {
         self.emitOp(op);
         self.emitByte(byte);
-        if (op == .collapse or op == .array or op == .array_append) self.stack_height -= byte;
-        if (op == .object or op == .object_spread) self.stack_height -= 2 * @as(i16, byte);
+        switch (op) {
+            .collapse, .array, .array_append, .object_rest => self.stack_height -= byte,
+            .object, .object_spread => self.stack_height -= 2 * @as(i16, byte),
+            else => return,
+        }
     }
 
     fn emitByte(self: *Compiler, byte: u8) void {
@@ -1364,8 +1423,8 @@ fn stackEffect(op: OpCode) i8 {
         .add, .band, .bor, .bxor, .divide, .equal, .exponent, .get_index, .greater, .in, .less, .modulo, .multiply, .set_field, .shift_left, .shift_right, .subtract => -1, // pop two, push one
         .array_rest, .bnot, .get_field, .negate, .not => 0, // pop one, push one
         .set_index => -2, // pop three, push one
-        .check_array, .jump, .jump_if_false, .jump_if_nil, .jump_if_not_nil, .jump_if_true, .loop, .set_global, .set_local => 0, // peek
-        .array_append, .collapse, .object_spread => 0, // operand-dependent
+        .check_array, .check_key, .check_object, .jump, .jump_if_false, .jump_if_nil, .jump_if_not_nil, .jump_if_true, .loop, .set_global, .set_local => 0, // peek
+        .array_append, .collapse, .object_rest, .object_spread => 0, // operand-dependent
         .@"return", _ => 0,
     };
 }

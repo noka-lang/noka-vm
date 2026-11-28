@@ -40,6 +40,22 @@ pub fn spread(heap: *Heap, source: Ref, pairs: []const Value) ?Ref {
     return ref;
 }
 
+/// Allocates a copy of the object at `source` without the keys in `keys`.
+/// Returns null if it doesn't fit.
+pub fn without(heap: *Heap, source: Ref, keys: []const Value) ?Ref {
+    const ref = allocEmpty(heap, @intCast(entries(heap, source).len / 2)) orelse return null;
+
+    const pairs = entries(heap, source);
+    var i: usize = 0;
+    outer: while (i < pairs.len) : (i += 2) {
+        for (keys) |key| {
+            if (strings.equal(heap, pairs[i].string, key.string)) continue :outer;
+        }
+        arrays.append(heap, ref, pairs[i..][0..2]);
+    }
+    return ref;
+}
+
 /// Allocates an object with no keys and room for `pairs` of them, or returns null if it doesn't fit.
 fn allocEmpty(heap: *Heap, pairs: u32) ?Ref {
     const ref = arrays.alloc(heap, pairs * 2) orelse return null;

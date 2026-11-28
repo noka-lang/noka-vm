@@ -44,6 +44,9 @@ pub const OpCode = enum(u8) {
     // destructuring
     check_array,
     array_rest,
+    check_object,
+    check_key,
+    object_rest,
     // TODO: label
     jump,
     jump_if_false,
