@@ -1529,9 +1529,9 @@ A caught panic is an `error` whose `.data` is `{line: n}` and whose `.kind` is o
 
 | Kind | Raised by |
 |---|---|
-| `"type"` | wrong operand types, calling a non-function, a non-boolean in `and`/`or`/`not` or a condition, a non-string object key |
+| `"type"` | wrong operand types, calling a non-function, a non-boolean in `and`/`or`/`not` or a condition, a non-string object key, destructuring a non-array with an array pattern or a non-object with an object pattern |
 | `"undefined"` | undefined name, local used before its declaration |
-| `"index"` | index 0, fractional index, write past `len + 1`, multi-character string write, a color outside 1 to 32 |
+| `"index"` | index 0, fractional index, write past `len + 1`, multi-character string write, a color outside 1 to 32, a destructured array or object missing an element or key that has no default |
 | `"frozen"` | mutating a frozen value, assigning a constant or built-in at runtime, reassigning an error's fields |
 | `"math"` | division or modulo by zero, bitwise operand or shift out of range, non-integer `for` bounds, `for` step 0, bad `rnd` bounds |
 | `"args"` | unknown label, same argument by position and by label, unknown key name |
