@@ -298,13 +298,19 @@ pub const Compiler = struct {
                 at = -@as(f64, @floatFromInt(after - (count - b) + 1));
                 needs = b + after;
             }
-            min = needs;
 
-            if (!self.match(.underscore)) {
+            if (self.match(.underscore)) {
+                min = needs;
+            } else {
                 self.emitOpByte(.get_local, source);
                 self.emitConstant(.{ .number = at });
                 self.emitOp(.get_index);
-                self.patternTarget(d);
+
+                if (!self.patternTarget(d, null)) {
+                    min = needs;
+                } else if (before != null) {
+                    return self.errorAtPrevious("elements after a rest can't have defaults");
+                }
             }
 
             if (!self.match(.comma)) break;
@@ -374,12 +380,12 @@ pub const Compiler = struct {
             const slot = self.chunk.addConstant(.{ .string = key }) orelse return;
             self.emitOpByte(.get_local, source);
             self.emitOpWithIndex(.get_field, slot);
-            self.emitOpWithIndex(.check_key, slot);
 
             if (self.match(.colon)) {
-                self.patternTarget(d);
+                _ = self.patternTarget(d, slot);
             } else if (name.type == .identifier) {
                 // Shorthand: `{name}` = `{name: name}`.
+                _ = self.patternDefault(slot);
                 self.bindValue(d, name);
             } else {
                 return self.errorAtCurrentFmt("expected ':' after keyword key '{s}'", .{name.lexeme});
@@ -389,7 +395,7 @@ pub const Compiler = struct {
         }
         self.consume(.curly_right, "expected '}' after pattern");
 
-        // The rest can be written anywhere, but every pattern needs to name a key.
+        // The rest can be written anywhere, but must have every key the pattern names.
         if (rest) |name| {
             self.emitOpByte(.get_local, source);
             for (keys[0..count]) |key| self.emitConstant(.{ .string = key });
@@ -398,10 +404,49 @@ pub const Compiler = struct {
         }
     }
 
-    /// Binds the value on top of the stack to the name at `current`.
-    fn patternTarget(self: *Compiler, d: *Destructure) void {
-        self.consume(.identifier, "expected name or pattern");
-        self.bindValue(d, self.previous);
+    /// Binds the value on top of the stack to the name or nested pattern at `current`.
+    /// Returns whether it has a default. `key` is the constant slot of the object key the value
+    /// came from, if any.
+    fn patternTarget(self: *Compiler, d: *Destructure, key: ?u16) bool {
+        if (self.match(.identifier)) {
+            const name = self.previous;
+            const defaulted = self.patternDefault(key);
+            self.bindValue(d, name);
+            return defaulted;
+        }
+
+        if (!self.check(.bracket_left) and !self.check(.curly_left)) {
+            self.errorAtCurrent("expected name or pattern");
+            return false;
+        }
+
+        // A nested pattern's default is written after it but has to run first.
+        const nested = self.save();
+        self.skipBrackets();
+        const defaulted = self.patternDefault(key);
+        const end = self.save();
+
+        self.restore(nested);
+        self.pattern(d);
+        self.restore(end);
+        return defaulted;
+    }
+
+    /// Replaces a nil value on top of the stack with the `??` default at `current`, if there is one.
+    /// Without one, a nil value from the object key `key` panics.
+    /// Returns whether there was a default.
+    fn patternDefault(self: *Compiler, key: ?u16) bool {
+        if (!self.match(.question_question)) {
+            if (key) |slot| self.emitOpWithIndex(.check_key, slot);
+            return false;
+        }
+
+        // Unlike the `??` operator, a default is a whole expression.
+        const end = self.emitJump(.jump_if_not_nil);
+        self.emitOp(.pop);
+        self.expression();
+        self.patchJump(end);
+        return true;
     }
 
     /// Records the value on top of the stack as one the pattern binds to `name`, or as a source

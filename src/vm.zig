@@ -1729,6 +1729,34 @@ test "an object rest can move the object it copies from" {
     try expectOutput("junk : [1]\no : {a: 1, s: \"a\" + \"b\"}\n{a, *r} : (junk = nil) ?? o\nr", "{s: \"ab\"}");
 }
 
+test "destructuring defaults" {
+    try expectOutput("[a, b, c ?? 0] : [1, 2]\nc", "0");
+    try expectOutput("[a, b ?? 0] : [1, nil]\nb", "0");
+    try expectOutput("[a ?? 9] : [1]\na", "1");
+    try expectOutput("[a, b ?? 0, *r] : [1]\n[a, b, r]", "[1, 0, []]");
+    try expectOutput("{name, age ?? 0} : {name: \"noka\"}\nage", "0");
+    try expectOutput("{name: who ?? \"anon\"} : {}\nwho", "anon");
+    try expectOutput("{a ?? [1, 2][2]} : {}\na", "2");
+    try expectOutput("{a ?? 0, *rest} : {b: 1}\n[a, rest]", "[0, {b: 1}]");
+    try expectOutput("do\n[a, b ?? a] : [1]\nb\nend", "1");
+    try expectOutput("[a ?? nil ?? 3] : [nil]\na", "3");
+    try expectOutput("{a ?? false or 4} : {}\na", "4");
+    try expectOutput("[a ?? false or true] : [false]\na", "false");
+    try expectFailure("[a ?? 0, b] : [nil]", .index, "array pattern expected at least 2 elements, got 1");
+    try expectFailure("[*r, a ?? 0] : [1]", .compile, "at '0': elements after a rest can't have defaults");
+}
+
+test "nested patterns" {
+    try expectOutput("data : {pos: [10, 20], stats: {hp: 100}}\n{pos: [x, y], stats: {hp}} : data\n[x, y, hp]", "[10, 20, 100]");
+    try expectOutput("do\n{pos: [x, y], stats: {hp}} # {pos: [10, 20], stats: {hp: 100}}\n[x, y, hp]\nend", "[10, 20, 100]");
+    try expectOutput("{pos: [x, y] ?? [0, 0]} : {}\n[x, y]", "[0, 0]");
+    try expectOutput("[[a, *b], {c: [d]}] : [[1, 2, 3], {c: [4]}]\n[a, b, d]", "[1, [2, 3], 4]");
+    try expectOutput("[[a] ?? [5], b] : [nil, 2]\n[a, b]", "[5, 2]");
+    try expectFailure("{pos: [x, y]} : {pos: 1}", .type, "array pattern expected array, got number");
+    try expectFailure("{pos: [x]} : {}", .index, "missing key 'pos'");
+    try expectFailure("[a, 5] : [1, 2]", .compile, "at '5': expected name or pattern");
+}
+
 test "a bracket at the start of a statement is still a literal without ':', '#', or '='" {
     try expectOutput("[1, 2]", "[1, 2]");
     try expectOutput("{a: 1}", "{a: 1}");
