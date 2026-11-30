@@ -1757,6 +1757,20 @@ test "nested patterns" {
     try expectFailure("[a, 5] : [1, 2]", .compile, "at '5': expected name or pattern");
 }
 
+test "destructuring assignment" {
+    try expectOutput("a : 1\nb : 2\n[a, b] = [b, a]\n[a, b]", "[2, 1]");
+    try expectOutput("do\na : 1\nb : 2\n[a, b] = [b, a]\n[a, b]\nend", "[2, 1]");
+    try expectOutput("x : 0\ny : 0\n{pos: [x, y]} = {pos: [3, 4]}\n[x, y]", "[3, 4]");
+    try expectOutput("a : 0\nr : 0\n[a, *r] = [1, 2]\n[a, r]", "[1, [2]]");
+    try expectOutput("a : 0\nb : 0\n{a, b ?? 7} = {a: 1}\n[a, b]", "[1, 7]");
+    try expectOutput("a : 0\n[a] = [1]", "nil");
+    try expectFailure("a # 1\n[a] = [2]", .frozen, "'a' is constant and cannot be reassigned");
+    try expectFailure("do\na # 1\n[a] = [2]\nend", .compile, "at 'a': 'a' is constant and cannot be reassigned");
+    try expectFailure("[nope] = [1]", .undefined, "undefined variable 'nope'");
+    try expectFailure("[dt] = [1]", .compile, "at 'dt': cannot assign to built-in 'dt'");
+    try expectFailure("a : 0\n[a, a] = [1, 2]", .compile, "at 'a': 'a' is assigned twice in one pattern");
+}
+
 test "a bracket at the start of a statement is still a literal without ':', '#', or '='" {
     try expectOutput("[1, 2]", "[1, 2]");
     try expectOutput("{a: 1}", "{a: 1}");

@@ -238,7 +238,7 @@ pub const Compiler = struct {
         var d = Destructure{ .mut = switch (self.current.type) {
             .colon => .mutable,
             .pound => .constant,
-            else => return self.unsupported(),
+            else => null,
         } };
         self.advance();
         self.expression();
@@ -475,7 +475,21 @@ pub const Compiler = struct {
                 self.emitOp(.pop);
                 continue;
             };
-            self.defineGlobal(name, d.mut.?);
+
+            if (d.mut) |mut| {
+                self.defineGlobal(name, mut);
+                continue;
+            }
+
+            // Repeated names keep their first value.
+            for (d.names[0..i]) |earlier| {
+                const e = earlier orelse continue;
+                if (std.mem.eql(u8, e.lexeme, name.lexeme)) {
+                    return self.errorAtFmt(name, "'{s}' is assigned twice in one pattern", .{name.lexeme});
+                }
+            }
+            self.storeVariable(name);
+            self.emitOp(.pop);
         }
     }
 
@@ -1152,44 +1166,33 @@ pub const Compiler = struct {
     fn variable(self: *Compiler) void {
         const name = self.previous;
 
-        if (self.resolveLocal(name)) |local| {
-            const slot = local.slot;
-            const mut = local.mut;
-
-            if (self.can_assign and self.match(.equal)) {
-                if (mut == .constant) {
-                    self.errorAtFmt(name, "'{s}' is constant and cannot be reassigned", .{name.lexeme});
-                    return;
-                }
-
-                self.expression();
-                self.emitOpByte(.set_local, slot);
-                return;
-            }
-
-            self.emitOpByte(.get_local, slot);
-            return;
+        if (self.can_assign and self.match(.equal)) {
+            self.expression();
+            return self.storeVariable(name);
         }
 
-        if (builtins.find(name.lexeme)) |builtin| {
-            if (self.can_assign and self.match(.equal)) {
-                self.errorAtFmt(name, "cannot assign to built-in '{s}'", .{name.lexeme});
-                return;
-            }
+        if (self.resolveLocal(name)) |local| return self.emitOpByte(.get_local, local.slot);
+        if (builtins.find(name.lexeme)) |builtin| return self.emitOpByte(.get_builtin, builtin);
 
-            self.emitOpByte(.get_builtin, builtin);
-            return;
+        const global = self.globalSlot(name) orelse return;
+        self.emitOpWithIndex(.get_global, global);
+    }
+
+    /// Stores the value on top of the stack in the variable `name`.
+    fn storeVariable(self: *Compiler, name: Token) void {
+        if (self.resolveLocal(name)) |local| {
+            if (local.mut == .constant) {
+                return self.errorAtFmt(name, "'{s}' is constant and cannot be reassigned", .{name.lexeme});
+            }
+            return self.emitOpByte(.set_local, local.slot);
+        }
+
+        if (builtins.find(name.lexeme) != null) {
+            return self.errorAtFmt(name, "cannot assign to built-in '{s}'", .{name.lexeme});
         }
 
         const global = self.globalSlot(name) orelse return;
-
-        if (self.can_assign and self.match(.equal)) {
-            self.expression();
-            self.emitOpWithIndex(.set_global, global);
-            return;
-        }
-
-        self.emitOpWithIndex(.get_global, global);
+        self.emitOpWithIndex(.set_global, global);
     }
 
     fn whileExpr(self: *Compiler) void {
