@@ -481,7 +481,7 @@ pub const Compiler = struct {
                 continue;
             }
 
-            // Repeated names keep their first value.
+            // A repeated name is an error.
             for (d.names[0..i]) |earlier| {
                 const e = earlier orelse continue;
                 if (std.mem.eql(u8, e.lexeme, name.lexeme)) {

@@ -7,5 +7,5 @@ authors = ["Cam Hardy"]
 
 [grammars.noka]
 repository = "file:///Users/camhardy/Documents/Programming/noka-vm"
-rev = "COMMIT_SHA"
+rev = "733a60cb4b7a1bcf72a8e54817990cad867388cc"
 path = "editors/tree-sitter-noka"

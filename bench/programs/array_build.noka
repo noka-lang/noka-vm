@@ -1,0 +1,18 @@
+// Builds a 1000-element array by writing one past the end, 1000 times over. Each finished array
+// becomes garbage, so the collector runs too.
+// iterations: 1000000
+// expect: 1000
+do
+  a : []
+  k : 0
+  while k < 1000
+    a = []
+    i : 1
+    while i <= 1000
+      a[i] = i
+      i = i + 1
+    end
+    k = k + 1
+  end
+  a[1000]
+end

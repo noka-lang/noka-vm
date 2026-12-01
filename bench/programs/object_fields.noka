@@ -1,0 +1,14 @@
+// Object field reads and writes inside a block: each pass moves a point by its velocity, so it
+// reads four fields and writes two.
+// iterations: 1000000
+// expect: {x: 1000000, y: 2000000, vx: 1, vy: 2}
+do
+  p : { x: 0, y: 0, vx: 1, vy: 2}
+  i : 0
+  while i < 1000000
+    p.x = p.x + p.vx
+    p.y = p.y + p.vy
+    i = i + 1
+  end
+  p
+end
