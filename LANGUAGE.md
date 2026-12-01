@@ -532,13 +532,14 @@ pat_elem       = IDENTIFIER [ "??" expression ]
                | pattern [ "??" expression ]
 
 object_pattern = "{" [ obj_pat { "," obj_pat } [ "," ] ] "}"
-obj_pat        = IDENTIFIER [ ":" ( IDENTIFIER | pattern ) ] [ "??" expression ]
+obj_pat        = IDENTIFIER [ "??" expression ]
+               | field_name ":" ( IDENTIFIER | pattern ) [ "??" expression ]
                | "*" IDENTIFIER
 ```
 
 Patterns nest freely. The same pattern syntax is reused in function parameters (`fn foo({x, y})`) and for-in loops (`for {name} in people`).
 
-A `*rest` element collects whatever slots are not bound by the other elements. It may appear in any position within an `array_pattern`, `object_pattern`, or `params` list (at most one per pattern). Elements before `*rest` bind positionally from the start; elements after it bind positionally from the end (for arrays) or by name (for objects).
+A `*rest` element collects whatever slots are not bound by the other elements. It may appear in any position within an `array_pattern`, `object_pattern`, or `params` list (at most one per pattern). Elements before `*rest` bind positionally from the start; elements after it bind positionally from the end (for arrays) or by name (for objects). An element after an array `*rest` can't have a `??` default (compile error).
 
 ### Expression Grammar (Precedence: lowest to highest)
 
@@ -1873,7 +1874,7 @@ nums : [1, 2, 3, 4, 5]
 [_, y] : pos             // ignore first element
 ```
 
-Extra values in the source are ignored. Too few values is a runtime error unless the missing elements have `??` defaults.
+Extra values in the source are ignored. A source too short for the elements without defaults panics with `"index"`. A source that isn't an array panics with `"type"`.
 
 ### Object Destructuring
 
@@ -1888,7 +1889,7 @@ info : {name: "noka", ver: 2, id: 5}
 {name, *rest} : info         // name = "noka", rest = {ver: 2, id: 5}
 ```
 
-Variable names must match key names (unless renamed with `:`). Destructuring a missing key without a default is a runtime error.
+Variable names must match key names (unless renamed with `:`). A missing key without a default panics with `"index"`. A key given `nil` isn't stored, so a `nil` value counts as missing. A source that isn't an object panics with `"type"`. The rest is a shallow copy of the source without the keys the pattern names, wherever the rest is written.
 
 ### Defaults
 
@@ -1899,7 +1900,7 @@ Use `??` to provide default values for missing elements:
 {name, age ?? 0} : {name: "noka"}    // age = 0
 ```
 
-With a `??` default, missing values use the default instead of erroring.
+A default replaces any `nil` value, so `[a, b ?? 0] : [1, nil]` gives `b = 0`. It runs only when it's used. It is a whole expression up to the next `,` or closing bracket, so `{a ?? x or y}` means `a ?? (x or y)`. A default can use names bound earlier in the same pattern, as in `[a, b ?? a]`. An object rest binds after every key, wherever it's written.
 
 ### Rename Plus Default
 
@@ -1921,6 +1922,14 @@ data : {pos: [10, 20], stats: {hp: 100}}
 
 // With defaults on a nested pattern
 {pos: [x, y] ?? [0, 0]} : data
+```
+
+### Assigning With `=`
+
+A pattern followed by `=` assigns existing variables instead of declaring new ones. Each name follows the rules of `x = value`: a constant or built-in can't be assigned, and an undefined name panics. A name can appear only once in an `=` pattern (compile error).
+
+```
+[a, b] = [b, a]    // swap
 ```
 
 ### In Function Parameters

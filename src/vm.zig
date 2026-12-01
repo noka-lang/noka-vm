@@ -1771,6 +1771,14 @@ test "destructuring assignment" {
     try expectFailure("a : 0\n[a, a] = [1, 2]", .compile, "at 'a': 'a' is assigned twice in one pattern");
 }
 
+test "a default can use a name bound earlier in the pattern" {
+    try expectOutput("[a, b ?? a] : [1]\nb", "1");
+    try expectOutput("{a, b: c ?? a} : {a: 2}\nc", "2");
+    try expectOutput("{pos: [x, y ?? x]} : {pos: [3]}\ny", "3");
+    try expectOutput("a : 5\nb : 0\n[a, b ?? a] = [1]\nb", "1");
+    try expectOutput("do\na : 5\nb : 0\n[a, b ?? a] = [1]\nb\nend", "1");
+}
+
 test "a bracket at the start of a statement is still a literal without ':', '#', or '='" {
     try expectOutput("[1, 2]", "[1, 2]");
     try expectOutput("{a: 1}", "{a: 1}");

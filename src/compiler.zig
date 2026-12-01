@@ -450,47 +450,39 @@ pub const Compiler = struct {
     }
 
     /// Records the value on top of the stack as one the pattern binds to `name`, or as a source
-    /// when `name` is null.
+    /// when `name` is null. Names are bound right away, so later defaults in the pattern can use
+    /// earlier names.
     fn bindValue(self: *Compiler, d: *Destructure, name: ?Token) void {
         if (d.count == d.names.len) return self.errorAtPrevious("too many values in one pattern");
         d.names[d.count] = name;
         d.count += 1;
 
         // A local is declared as soon as its value is pushed, and its value stays there.
-        const mut = d.mut orelse return;
-        if (self.scope_depth == 0) return;
-        if (name) |n| self.declareLocal(n, mut) else _ = self.declareSynthetic();
+        if (d.mut != null and self.scope_depth > 0) {
+            if (name) |n| self.declareLocal(n, d.mut.?) else _ = self.declareSynthetic();
+            return;
+        }
+
+        // Anything else is bound from a copy, and finishDestructure pops the value.
+        const n = name orelse return;
+        if (d.mut) |mut| {
+            self.emitOpByte(.get_local, @intCast(self.stack_height - 1));
+            return self.defineGlobal(n, mut);
+        }
+
+        for (d.names[0 .. d.count - 1]) |earlier| {
+            const e = earlier orelse continue;
+            if (std.mem.eql(u8, e.lexeme, n.lexeme)) {
+                return self.errorAtFmt(n, "'{s}' is assigned twice in one pattern", .{n.lexeme});
+            }
+        }
+        self.storeVariable(n);
     }
 
-    /// Binds the names of the values the pattern pushed, then pops them, unless they're locals
-    /// that stay on the stack.
+    /// Pops the values the pattern pushed, unless they're locals that stay on the stack.
     fn finishDestructure(self: *Compiler, d: *const Destructure) void {
         if (d.mut != null and self.scope_depth > 0) return;
-
-        // Top of the stack first.
-        var i = d.count;
-        while (i > 0) {
-            i -= 1;
-            const name = d.names[i] orelse {
-                self.emitOp(.pop);
-                continue;
-            };
-
-            if (d.mut) |mut| {
-                self.defineGlobal(name, mut);
-                continue;
-            }
-
-            // A repeated name is an error.
-            for (d.names[0..i]) |earlier| {
-                const e = earlier orelse continue;
-                if (std.mem.eql(u8, e.lexeme, name.lexeme)) {
-                    return self.errorAtFmt(name, "'{s}' is assigned twice in one pattern", .{name.lexeme});
-                }
-            }
-            self.storeVariable(name);
-            self.emitOp(.pop);
-        }
+        for (0..d.count) |_| self.emitOp(.pop);
     }
 
     fn statement(self: *Compiler) void {
