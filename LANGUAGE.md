@@ -1874,7 +1874,7 @@ nums : [1, 2, 3, 4, 5]
 [_, y] : pos             // ignore first element
 ```
 
-Extra values in the source are ignored. A source too short for the elements without defaults panics with `"index"`. A source that isn't an array panics with `"type"`.
+Extra values in the source are ignored. A source too short for the elements without defaults panics with `"index"`. With a rest, every element before and after it needs a value, even one with a default (because those elements can't share a value).
 
 ### Object Destructuring
 

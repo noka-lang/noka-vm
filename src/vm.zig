@@ -1777,6 +1777,14 @@ test "a default can use a name bound earlier in the pattern" {
     try expectOutput("{pos: [x, y ?? x]} : {pos: [3]}\ny", "3");
     try expectOutput("a : 5\nb : 0\n[a, b ?? a] = [1]\nb", "1");
     try expectOutput("do\na : 5\nb : 0\n[a, b ?? a] = [1]\nb\nend", "1");
+    try expectFailure("{*r, a ?? r} : {b: 1}", .undefined, "undefined variable 'r'");
+}
+
+test "an error before or inside a pattern's source is reported" {
+    try expectFailure("[a] : )", .compile, "at ')': expected expression");
+    try expectFailure("{a} : ", .compile, "at end: expected expression");
+    try expectFailure("x : 1 +\n[a] : [1]", .compile, "at '\\n': expected expression");
+    try expectFailure("[[x] ?? )] : [1]", .compile, "at ')': expected expression");
 }
 
 test "a bracket at the start of a statement is still a literal without ':', '#', or '='" {

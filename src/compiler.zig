@@ -255,6 +255,9 @@ pub const Compiler = struct {
 
     /// Takes apart the value on top of the stack with the pattern at `current`.
     fn pattern(self: *Compiler, d: *Destructure) void {
+        // After an error the stack height can't be trusted (and the code never runs anyway).
+        if (self.had_error) return;
+
         if (self.match(.bracket_left)) return self.arrayPattern(d);
         if (self.match(.curly_left)) return self.objectPattern(d);
         self.errorAtCurrent("expected '[' or '{' to start a pattern");
@@ -463,7 +466,8 @@ pub const Compiler = struct {
             return;
         }
 
-        // Anything else is bound from a copy, and finishDestructure pops the value.
+        // Anything else is bound immediately, and finishDestructure pops the value.
+        // `define_global` pops, so it gets a copy. `set_local` and `set_global` peek.
         const n = name orelse return;
         if (d.mut) |mut| {
             self.emitOpByte(.get_local, @intCast(self.stack_height - 1));

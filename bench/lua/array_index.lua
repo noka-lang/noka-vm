@@ -1,4 +1,4 @@
--- Twin of programs/array_index.noka
+-- Twin of programs/array_index.noka.
 do
   local a = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }
   local i = 0

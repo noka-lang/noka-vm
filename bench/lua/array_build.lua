@@ -1,4 +1,4 @@
--- Twin of programs/array_build.noka
+-- Twin of programs/array_build.noka.
 do
   local a = {}
   local k = 0
