@@ -1,0 +1,11 @@
+id = "noka"
+name = "NokaScript"
+description = "NokaScript syntax highlighting."
+version = "0.0.1"
+schema_version = 1
+authors = ["Cam Hardy"]
+
+[grammars.noka]
+repository = "file:///Users/camhardy/Documents/Programming/noka-vm"
+rev = "COMMIT_SHA"
+path = "editors/tree-sitter-noka"
