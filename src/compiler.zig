@@ -8,7 +8,9 @@ const Chunk = chunk_mod.Chunk;
 const OpCode = chunk_mod.OpCode;
 const Value = @import("value.zig").Value;
 const Heap = @import("heap.zig").Heap;
-const Ref = @import("heap.zig").Ref;
+const functions = @import("functions.zig");
+const heap_mod = @import("heap.zig");
+const Ref = heap_mod.Ref;
 const strings = @import("strings.zig");
 const builtins = @import("builtins.zig");
 const globals = @import("globals.zig");
@@ -59,7 +61,11 @@ pub const Compiler = struct {
     local_count: u8 = 0,
     scope_depth: u8 = 0,
     stack_height: i16 = 0,
+    /// The highest `stack_height` has been in the function being compiled.
+    max_height: i16 = 0,
     loop: ?*Loop = null,
+    /// The function being compiled, or null at top level.
+    compiling: ?Ref = null,
 
     /// Jumps out of the optional accesses in the chains being compiled, innermost chain last.
     chain_jumps: [chain_jump_max]usize = undefined,
@@ -85,6 +91,17 @@ pub const Compiler = struct {
         base: i16,
         stops: [loop_stop_max]usize = undefined,
         stop_count: usize = 0,
+    };
+
+    /// The state that belongs to the function being compiled. A nested function swaps it out.
+    const Body = struct {
+        locals: [256]Local,
+        local_count: u8,
+        scope_depth: u8,
+        stack_height: i16,
+        max_height: i16,
+        loop: ?*Loop,
+        compiling: ?Ref,
     };
 
     /// A position in the source to come back to.
@@ -149,6 +166,7 @@ pub const Compiler = struct {
         }
 
         if (self.isDestructuring()) return self.destructuring();
+        if (self.check(.@"fn") and self.nextIs(.identifier)) return self.functionDeclaration();
 
         self.statement();
     }
@@ -205,6 +223,97 @@ pub const Compiler = struct {
         }
 
         self.emitOp(.nil);
+    }
+
+    fn functionDeclaration(self: *Compiler) void {
+        self.advance(); // consume `fn`
+        self.advance(); // consume the function name
+        const name = self.previous;
+
+        self.functionBody(name);
+        self.endStatement();
+        if (self.scope_depth == 0) self.defineGlobal(name, .mutable) else self.declareLocal(name, .mutable);
+
+        self.emitOp(.nil);
+    }
+
+    /// Compiles the parameters and body at `current`, then pushes the function.
+    fn functionBody(self: *Compiler, name: ?Token) void {
+        const name_ref = if (name) |n| self.internName(n) orelse return else heap_mod.none;
+        const ref = functions.alloc(self.heap, name_ref) orelse return self.errorAtPrevious("out of memory for functions");
+        const func = functions.get(self.heap, ref);
+
+        // The body is only run by calls, so the code around it jumps over it.
+        const skip = self.emitJump(.jump);
+        func.code = @intCast(self.chunk.code_count);
+
+        const outer = self.saveBody();
+        self.local_count = 0;
+        // A body's names are locals.
+        self.scope_depth = 1;
+        self.loop = null;
+        self.compiling = ref;
+
+        // A call puts the function in slot 0 and its arguments above it.
+        self.stack_height = 1;
+        _ = self.declareSynthetic();
+        func.arity = self.parameters();
+        self.max_height = self.stack_height;
+
+        if (self.match(.newline)) {
+            self.block(.end);
+            self.consume(.end, "expected 'end' to close function");
+        } else {
+            self.expression();
+        }
+        self.emitOp(.@"return");
+        func.slots = @intCast(self.max_height);
+
+        self.restoreBody(outer);
+        self.patchJump(skip);
+        self.emitConstant(.{ .function = ref });
+    }
+
+    /// Declares the parameter list at `current` as locals, and returns how many there are.
+    fn parameters(self: *Compiler) u8 {
+        self.consume(.paren_left, "expected '(' before parameters");
+        var count: u8 = 0;
+        while (!self.check(.paren_right) and !self.check(.eof)) {
+            if (count == std.math.maxInt(u8)) {
+                self.errorAtCurrent("too many parameters");
+                return count;
+            }
+            self.consume(.identifier, "expected parameter name");
+            self.stack_height += 1;
+            self.declareLocal(self.previous, .mutable);
+            count += 1;
+
+            if (!self.match(.comma)) break;
+        }
+        self.consume(.paren_right, "expected ')' after parameters");
+        return count;
+    }
+
+    fn saveBody(self: *Compiler) Body {
+        return .{
+            .locals = self.locals,
+            .local_count = self.local_count,
+            .scope_depth = self.scope_depth,
+            .stack_height = self.stack_height,
+            .max_height = self.max_height,
+            .loop = self.loop,
+            .compiling = self.compiling,
+        };
+    }
+
+    fn restoreBody(self: *Compiler, body: Body) void {
+        self.locals = body.locals;
+        self.local_count = body.local_count;
+        self.scope_depth = body.scope_depth;
+        self.stack_height = body.stack_height;
+        self.max_height = body.max_height;
+        self.loop = body.loop;
+        self.compiling = body.compiling;
     }
 
     /// Pops the value on top of the stack into a new global.
@@ -496,6 +605,7 @@ pub const Compiler = struct {
     }
 
     fn branchBody(self: *Compiler) void {
+        if (self.match(.ret)) return self.retStatement();
         if (self.match(.stop)) return self.stopStatement();
         if (self.match(.next)) return self.nextStatement();
         self.expression();
@@ -513,6 +623,16 @@ pub const Compiler = struct {
         if (loop.stop_count == loop.stops.len) return self.errorAtPrevious("too many 'stop's in one loop");
         loop.stops[loop.stop_count] = self.emitJump(.jump);
         loop.stop_count += 1;
+
+        self.stack_height = entry + 1;
+    }
+
+    fn retStatement(self: *Compiler) void {
+        if (self.compiling == null) return self.errorAtPrevious("'ret' outside of a function");
+        const entry = self.stack_height;
+
+        if (self.check(.newline) or self.check(.eof) or self.check(.end)) self.emitOp(.nil) else self.expression();
+        self.emitOp(.@"return");
 
         self.stack_height = entry + 1;
     }
@@ -712,7 +832,23 @@ pub const Compiler = struct {
     }
 
     fn call(self: *Compiler) void {
-        self.unsupported();
+        self.emitOpByte(.call, self.arguments());
+    }
+
+    fn arguments(self: *Compiler) u8 {
+        var count: u8 = 0;
+        while (!self.check(.paren_right) and !self.check(.eof)) {
+            if (count == std.math.maxInt(u8)) {
+                self.errorAtCurrent("too many arguments");
+                return count;
+            }
+            self.expression();
+            count += 1;
+
+            if (!self.match(.comma)) break;
+        }
+        self.consume(.paren_right, "expected ')' after arguments");
+        return count;
     }
 
     fn caseBody(self: *Compiler, subject: ?u8) void {
@@ -923,7 +1059,7 @@ pub const Compiler = struct {
     }
 
     fn function(self: *Compiler) void {
-        self.unsupported();
+        self.functionBody(null);
     }
     fn grouping(self: *Compiler) void {
         self.expression();
@@ -1032,7 +1168,8 @@ pub const Compiler = struct {
     }
 
     fn optionalCall(self: *Compiler) void {
-        self.unsupported();
+        self.skipChainIfNil();
+        self.call();
     }
 
     fn optionalDot(self: *Compiler) void {
@@ -1321,6 +1458,14 @@ pub const Compiler = struct {
         self.previous = position.previous;
     }
 
+    /// Whether the token after `current` is a `t`.
+    fn nextIs(self: *Compiler, t: TokenType) bool {
+        const start = self.save();
+        defer self.restore(start);
+        self.advance();
+        return self.check(t);
+    }
+
     /// Advances past the bracket that opens at `current` and everything up to its match.
     fn skipBrackets(self: *Compiler) void {
         var depth: usize = 0;
@@ -1337,6 +1482,7 @@ pub const Compiler = struct {
     fn emitOp(self: *Compiler, op: OpCode) void {
         self.chunk.writeOp(op);
         self.stack_height += stackEffect(op);
+        self.max_height = @max(self.max_height, self.stack_height);
 
         if (self.stack_height > Chunk.stack_max) self.errorAtPrevious("expression too deep");
     }
@@ -1345,7 +1491,7 @@ pub const Compiler = struct {
         self.emitOp(op);
         self.emitByte(byte);
         switch (op) {
-            .collapse, .array, .array_append, .object_rest => self.stack_height -= byte,
+            .call, .collapse, .array, .array_append, .object_rest => self.stack_height -= byte,
             .object, .object_spread => self.stack_height -= 2 * @as(i16, byte),
             else => return,
         }
@@ -1463,12 +1609,12 @@ fn closesBracket(t: TokenType) bool {
 fn stackEffect(op: OpCode) i8 {
     return switch (op) {
         .array, .constant, .false, .get_builtin, .get_global, .get_local, .nil, .object, .true => 1, // push one
-        .array_spread, .define_const, .define_global, .pop, .print => -1, // pop one
+        .array_spread, .define_const, .define_global, .pop, .print, .@"return" => -1, // pop one
         .add, .band, .bor, .bxor, .divide, .equal, .exponent, .get_index, .greater, .in, .less, .modulo, .multiply, .set_field, .shift_left, .shift_right, .subtract => -1, // pop two, push one
         .array_rest, .bnot, .get_field, .negate, .not => 0, // pop one, push one
         .set_index => -2, // pop three, push one
         .check_array, .check_key, .check_object, .jump, .jump_if_false, .jump_if_nil, .jump_if_not_nil, .jump_if_true, .loop, .set_global, .set_local => 0, // peek
-        .array_append, .collapse, .object_rest, .object_spread => 0, // operand-dependent
-        .@"return", _ => 0,
+        .array_append, .call, .collapse, .object_rest, .object_spread => 0, // operand-dependent
+        _ => 0,
     };
 }

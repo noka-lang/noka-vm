@@ -31,6 +31,7 @@ pub fn disassembleInstruction(m: io.Handle, heap: *const Heap, chunk: *const Chu
         .bnot => simpleInstruction(m, "OP_BNOT", offset),
         .bor => simpleInstruction(m, "OP_BOR", offset),
         .bxor => simpleInstruction(m, "OP_BXOR", offset),
+        .call => byteInstruction(m, "OP_CALL", chunk, offset),
         .check_array => byteInstruction(m, "OP_CHECK_ARRAY", chunk, offset),
         .check_key => constantInstruction(m, heap, "OP_CHECK_KEY", chunk, offset),
         .check_object => simpleInstruction(m, "OP_CHECK_OBJECT", offset),

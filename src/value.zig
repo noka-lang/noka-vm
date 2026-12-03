@@ -4,6 +4,7 @@ const heap_mod = @import("heap.zig");
 const strings = @import("strings.zig");
 const arrays = @import("arrays.zig");
 const objects = @import("objects.zig");
+const functions = @import("functions.zig");
 
 /// How many arrays and objects deep `equals` and `print` go.
 pub const depth_max = 64;
@@ -15,7 +16,8 @@ pub const Value = union(enum) {
     string: heap_mod.Ref,
     array: heap_mod.Ref,
     object: heap_mod.Ref,
-    // TODO: function, error
+    function: heap_mod.Ref,
+    // TODO: error
 
     pub fn typeName(self: Value) []const u8 {
         return switch (self) {
@@ -25,7 +27,8 @@ pub const Value = union(enum) {
             .string => "string",
             .array => "array",
             .object => "object",
-            // TODO: function, error
+            .function => "function",
+            // TODO: error
         };
     }
 
@@ -72,14 +75,15 @@ pub const Value = union(enum) {
                 }
                 return true;
             },
-            // TODO: function, error
+            .function => self.function == b.function,
+            // TODO: error
         };
     }
 
     /// Returns the ref inside this value if it points into HEAP, otherwise null.
     pub fn ref(self: *Value) ?*heap_mod.Ref {
         return switch (self.*) {
-            .string, .array, .object => |*r| r,
+            .string, .array, .object, .function => |*r| r,
             else => null,
         };
     }
@@ -94,7 +98,12 @@ pub const Value = union(enum) {
                 var path: Path = .{};
                 self.printInside(m, heap, &path);
             },
-            // TODO: function, error
+            .function => |f| {
+                const name = functions.get(heap, f).name;
+                if (name == heap_mod.none) return io.print(m, "<fn>");
+                io.printf(m, "<fn {s}>", .{strings.bytes(heap, name)});
+            },
+            // TODO: error
         }
     }
 

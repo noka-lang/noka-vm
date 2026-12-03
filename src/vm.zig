@@ -14,6 +14,7 @@ const Ref = @import("heap.zig").Ref;
 const strings = @import("strings.zig");
 const arrays = @import("arrays.zig");
 const objects = @import("objects.zig");
+const functions = @import("functions.zig");
 const report_mod = @import("report.zig");
 const Reason = report_mod.Reason;
 const gc_stress = @import("build_options").gc_stress;
@@ -125,7 +126,12 @@ const Machine = struct {
         if (!Compiler.compile(source, &self.chunk, &self.heap, &self.names, &self.report)) return self.fail();
         if (debug_print_bytecode) debug.disassembleChunk(self, &self.heap, &self.chunk, "compiled code");
 
-        var vm = VM{ .machine = self, .chunk = &self.chunk, .stack = self.slots(memory.stack, Value) };
+        var vm = VM{
+            .machine = self,
+            .chunk = &self.chunk,
+            .stack = self.slots(memory.stack, Value),
+            .frames = self.slots(memory.frames, Frame),
+        };
 
         if (!vm.run()) return self.fail();
         if (!self.callIfDeclared(.init)) return self.fail();
@@ -247,15 +253,27 @@ fn interpret(bytes: []const u8, report: *Report, comptime entry: fn (*Machine, u
 
 // ---- VM ----------------------------------------------------------------------------------------
 
+const frames_max = 256;
+
+const Frame = extern struct {
+    ip: u32,
+    base: u32,
+};
+
 const VM = struct {
     machine: *Machine,
     chunk: *const Chunk,
     ip: usize = 0,
     stack: *[memory.stack_slots]Value,
     sp: usize = 0,
+    /// The current call's slot 0. Local slots count from here.
+    base: usize = 0,
+    frames: *[memory.frames.size / @sizeOf(Frame)]Frame,
+    frame_count: usize = 0,
 
     comptime {
         if (Chunk.stack_max > memory.stack_slots) @compileError("STACK must hold the largest chunk the compiler allows");
+        if (frames_max * @sizeOf(Frame) > memory.frames.size) @compileError("FRAMES must hold frames_max frames");
     }
 
     fn push(self: *VM, value: Value) void {
@@ -719,14 +737,13 @@ const VM = struct {
 
                     self.machine.globals[slot] = self.peek(0);
                 },
-                // TODO: replace absolute indices with frame-relative ones
                 .get_local => {
                     const slot = self.readByte();
-                    self.push(self.stack[slot]);
+                    self.push(self.stack[self.base + slot]);
                 },
                 .set_local => {
                     const slot = self.readByte();
-                    self.stack[slot] = self.peek(0);
+                    self.stack[self.base + slot] = self.peek(0);
                 },
                 .loop => {
                     const offset = self.readShort();
@@ -738,7 +755,45 @@ const VM = struct {
                     self.stack[self.sp - 1 - n] = self.stack[self.sp - 1];
                     self.sp -= n;
                 },
+                .call => {
+                    const argc = self.readByte();
+                    const callee = self.peek(argc);
+                    if (callee != .function) {
+                        return self.runtimeError(.type, "call expected function, got {s}", .{callee.typeName()});
+                    }
+                    const function = functions.get(&self.machine.heap, callee.function);
+
+                    const base = self.sp - argc - 1;
+                    if (self.frame_count == frames_max) {
+                        return self.runtimeError(.stack_overflow, "more than {d} nested calls", .{frames_max});
+                    }
+                    if (base + function.slots > memory.stack_slots) {
+                        return self.runtimeError(.stack_overflow, "more than {d} stack slots", .{memory.stack_slots});
+                    }
+
+                    // Missing arguments are nil, extra ones are dropped.
+                    const top = base + 1 + function.arity;
+                    if (self.sp < top) @memset(self.stack[self.sp..top], .nil);
+                    self.sp = top;
+
+                    self.frames[self.frame_count] = .{ .ip = @intCast(self.ip), .base = @intCast(self.base) };
+                    self.frame_count += 1;
+                    self.base = base;
+                    self.ip = function.code;
+                },
                 .@"return" => {
+                    if (self.frame_count > 0) {
+                        const result = self.pop();
+                        self.sp = self.base;
+                        self.push(result);
+
+                        self.frame_count -= 1;
+                        const frame = self.frames[self.frame_count];
+                        self.ip = frame.ip;
+                        self.base = frame.base;
+                        continue;
+                    }
+
                     // Temporary: print the result of the top-level expression.
                     // TODO: real `return` belongs to function calls; a top-level program should
                     // print via an explicit print statement/op instead of leaning on OP_RETURN.
@@ -1787,6 +1842,44 @@ test "an error before or inside a pattern's source is reported" {
     try expectFailure("[[x] ?? )] : [1]", .compile, "at ')': expected expression");
 }
 
+test "functions and calls" {
+    try expectOutput("fn add(a, b) a + b\nadd(1, 2)", "3");
+    try expectOutput("fn f(x)\ny : x * 2\ny + 1\nend\nf(5)", "11");
+    try expectOutput("double : fn(x) x * 2\ndouble(4)", "8");
+    try expectOutput("(fn(x) x + 1)(1)", "2");
+    try expectOutput("fn fact(n)\ncase\nn <= 1 -> 1\n_ -> n * fact(n - 1)\nend\nend\nfact(5)", "120");
+    try expectOutput("x : 1\nfn f()\nx : 2\nx\nend\n[f(), x]", "[2, 1]");
+    try expectOutput("do\na : 10\nfn g(b) b + 1\ng(a)\nend", "11");
+    try expectOutput("fn f()\nend\nf()", "nil");
+    try expectOutput("f : nil\nf?()", "nil");
+}
+
+test "missing arguments are nil, extra ones are dropped" {
+    try expectOutput("fn f(a, b) [a, b]\n[f(1), f(1, 2, 3)]", "[[1, nil], [1, 2]]");
+}
+
+test "functions print by name and compare by identity" {
+    try expectOutput("fn greet() 1\ngreet", "<fn greet>");
+    try expectOutput("fn() 1", "<fn>");
+    try expectOutput("[fn() 1]", "[<fn>]");
+    try expectOutput("fn f() 1\ng : f\nf == g", "true");
+    try expectOutput("a : fn() 1\nb : fn() 1\na == b", "false");
+}
+
+test "ret" {
+    try expectOutput("fn f(x)\ncase\nx > 0 -> ret \"pos\"\n_ -> nil\nend\n\"neg\"\nend\n[f(1), f(-1)]", "[\"pos\", \"neg\"]");
+    try expectOutput("fn f()\nret\n5\nend\nf()", "nil");
+    try expectOutput("fn f()\ni : 0\nwhile true\ni = i + 1\ncase\ni == 3 -> ret i\n_ -> nil\nend\nend\nend\nf()", "3");
+    try expectFailure("ret 1", .compile, "at 'ret': 'ret' outside of a function");
+}
+
+test "call panics" {
+    try expectFailure("5()", .type, "call expected function, got number");
+    try expectFailure("x : nil\nx()", .type, "call expected function, got nil");
+    try expectFailure("fn f() f()\nf()", .stack_overflow, "more than 256 nested calls");
+    try expectFailure("fn f(n)\ncase\nn > 0 -> [n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, f(n - 1)]\n_ -> 0\nend\nend\nf(300)", .stack_overflow, "more than 4096 stack slots");
+}
+
 test "a bracket at the start of a statement is still a literal without ':', '#', or '='" {
     try expectOutput("[1, 2]", "[1, 2]");
     try expectOutput("{a: 1}", "{a: 1}");
@@ -1976,10 +2069,7 @@ test "exceeding local and stack limits are compile errors" {
 
 test "unimplemented syntax is a compile error" {
     try expectFailure("1 + for", .compile, "at 'for': not supported (yet)");
-    try expectFailure("x : fn", .compile, "at 'fn': not supported (yet)");
     try expectFailure("this", .compile, "at 'this': not supported (yet)");
-    try expectFailure("x : 1\nx(", .compile, "at '(': not supported (yet)");
-    try expectFailure("x : 1\nx?(", .compile, "at '?(': not supported (yet)");
     try expectFailure("1 + != 2", .compile, "at '!=': expected expression");
 }
 

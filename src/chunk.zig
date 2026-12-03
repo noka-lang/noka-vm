@@ -65,6 +65,8 @@ pub const OpCode = enum(u8) {
     collapse,
     loop,
     print,
+    // functions
+    call,
     @"return",
     _,
 };

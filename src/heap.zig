@@ -20,7 +20,7 @@ pub fn aligned(n: u32) u32 {
     return std.mem.alignForward(u32, n, alignment);
 }
 
-pub const Kind = enum(u8) { string, array, object, slots };
+pub const Kind = enum(u8) { string, array, object, slots, function };
 
 pub const Header = extern struct {
     size: u32,
@@ -199,7 +199,7 @@ pub const Heap = struct {
     /// Calls `visit` on every ref the object at `at` holds.
     fn visitChildren(self: *Heap, at: Ref, comptime visit: fn (*Heap, *Ref) void) void {
         switch (self.header(at).kind) {
-            .string => {},
+            .string, .function => {},
             .array, .object => visit(self, &self.object(Collection, at).slots),
             .slots => for (self.slotValues(at)) |*value| {
                 if (value.ref()) |ref| visit(self, ref);
