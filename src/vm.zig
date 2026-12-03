@@ -52,6 +52,7 @@ const Machine = struct {
         const m = std.heap.page_allocator.create(Machine) catch return null;
         m.* = .{};
         m.globals = m.slots(memory.globals, Value);
+        m.chunk = .{ .code = m.region(memory.code), .constants = m.slots(memory.constants, Value) };
         @memset(m.globals, .nil);
         m.heap.init(m.region(memory.heap));
         m.names.reset();
@@ -78,6 +79,7 @@ const Machine = struct {
     fn reset(self: *Machine) void {
         // The collector scans every global with a slot.
         @memset(self.globals, .nil);
+        self.chunk = .{ .code = self.region(memory.code), .constants = self.slots(memory.constants, Value) };
         self.heap.reset();
         self.names.reset();
         self.failed = false;
@@ -117,26 +119,31 @@ const Machine = struct {
     }
 
     fn compileAndRun(self: *Machine, source: []const u8) Status {
-        self.chunk = .{ .code = self.region(memory.code), .constants = self.slots(memory.constants, Value) };
-
         // The compiler can't collect, so free any garbage an earlier eval left before it allocates
         // permanent strings. The stack is empty between evals.
         if (self.heap.top > self.heap.live) self.collect(&.{});
 
+        // Earlier evals' code stays in CODE
+        const start = self.chunk.code_count;
         if (!Compiler.compile(source, &self.chunk, &self.heap, &self.names, &self.report)) return self.fail();
         if (debug_print_bytecode) debug.disassembleChunk(self, &self.heap, &self.chunk, "compiled code");
 
-        var vm = VM{
-            .machine = self,
-            .chunk = &self.chunk,
-            .stack = self.slots(memory.stack, Value),
-            .frames = self.slots(memory.frames, Frame),
-        };
+        var vm = self.newVM();
+        vm.ip = start;
 
         if (!vm.run()) return self.fail();
         if (!self.callIfDeclared(.init)) return self.fail();
 
         return self.lifecycleStatus();
+    }
+
+    fn newVM(self: *Machine) VM {
+        return .{
+            .machine = self,
+            .chunk = &self.chunk,
+            .stack = self.slots(memory.stack, Value),
+            .frames = self.slots(memory.frames, Frame),
+        };
     }
 
     /// Collects garbage. The roots are `stack` and the globals.
@@ -167,9 +174,15 @@ const Machine = struct {
         const slot = self.declaredSlot(function) orelse return true;
         const value = self.globals[slot];
 
-        // TODO: call `value` once functions exist
-        self.report.write(.type, "'" ++ @tagName(function) ++ "' expected function, got {s}", .{value.typeName()});
-        return false;
+        if (value != .function) {
+            self.report.write(.type, "'" ++ @tagName(function) ++ "' expected function, got {s}", .{value.typeName()});
+            return false;
+        }
+
+        var vm = self.newVM();
+        vm.host_call = true;
+        vm.push(value);
+        return vm.callFunction(value.function, 0) and vm.run();
     }
 
     /// Returns the GLOBALS slot of `function`, or null if the program hasn't declared it.
@@ -270,6 +283,8 @@ const VM = struct {
     base: usize = 0,
     frames: *[memory.frames.size / @sizeOf(Frame)]Frame,
     frame_count: usize = 0,
+    /// Whether the host called the function in frame 1, so returning from it ends `run`.
+    host_call: bool = false,
 
     comptime {
         if (Chunk.stack_max > memory.stack_slots) @compileError("STACK must hold the largest chunk the compiler allows");
@@ -761,25 +776,7 @@ const VM = struct {
                     if (callee != .function) {
                         return self.runtimeError(.type, "call expected function, got {s}", .{callee.typeName()});
                     }
-                    const function = functions.get(&self.machine.heap, callee.function);
-
-                    const base = self.sp - argc - 1;
-                    if (self.frame_count == frames_max) {
-                        return self.runtimeError(.stack_overflow, "more than {d} nested calls", .{frames_max});
-                    }
-                    if (base + function.slots > memory.stack_slots) {
-                        return self.runtimeError(.stack_overflow, "more than {d} stack slots", .{memory.stack_slots});
-                    }
-
-                    // Missing arguments are nil, extra ones are dropped.
-                    const top = base + 1 + function.arity;
-                    if (self.sp < top) @memset(self.stack[self.sp..top], .nil);
-                    self.sp = top;
-
-                    self.frames[self.frame_count] = .{ .ip = @intCast(self.ip), .base = @intCast(self.base) };
-                    self.frame_count += 1;
-                    self.base = base;
-                    self.ip = function.code;
+                    if (!self.callFunction(callee.function, argc)) return false;
                 },
                 .@"return" => {
                     if (self.frame_count > 0) {
@@ -791,6 +788,7 @@ const VM = struct {
                         const frame = self.frames[self.frame_count];
                         self.ip = frame.ip;
                         self.base = frame.base;
+                        if (self.frame_count == 0 and self.host_call) return true;
                         continue;
                     }
 
@@ -806,6 +804,30 @@ const VM = struct {
                 _ => @panic("unknown opcode"),
             }
         }
+    }
+
+    /// Starts a call to `ref`. The function sits below its `argc` arguments on top of the stack.
+    fn callFunction(self: *VM, ref: Ref, argc: u8) bool {
+        const function = functions.get(&self.machine.heap, ref);
+
+        const base = self.sp - argc - 1;
+        if (self.frame_count == frames_max) {
+            return self.runtimeError(.stack_overflow, "more than {d} nested calls", .{frames_max});
+        }
+        if (base + function.slots > memory.stack_slots) {
+            return self.runtimeError(.stack_overflow, "more than {d} stack slots", .{memory.stack_slots});
+        }
+
+        // Missing arguments are nil, extra ones are dropped.
+        const top = base + 1 + function.arity;
+        if (self.sp < top) @memset(self.stack[self.sp..top], .nil);
+        self.sp = top;
+
+        self.frames[self.frame_count] = .{ .ip = @intCast(self.ip), .base = @intCast(self.base) };
+        self.frame_count += 1;
+        self.base = base;
+        self.ip = function.code;
+        return true;
     }
 
     /// Allocates a string of `len` bytes, collecting garbage first if the heap is full.
@@ -2429,4 +2451,88 @@ test "interpretDisc rejects an image past the disc size" {
     var report: Report = .{};
     try testing.expectEqual(Status.failed, interpretDisc(&big, &report));
     try testing.expectEqualStrings("disc\n0\n0\ndisc too large", report.text());
+}
+
+test "a function survives later evals" {
+    const m = noka_machine_new() orelse return error.OutOfMemory;
+    defer noka_machine_free(m);
+    io.beginCapture();
+    defer io.endCapture();
+
+    try testing.expectEqual(Status.finished, evalIn(m, "fn f() 42"));
+    try testing.expectEqual(Status.finished, evalIn(m, "x : 1"));
+    try testing.expectEqual(Status.finished, evalIn(m, "f()"));
+    try testing.expectEqualStrings("nil\nnil\n42\n", io.captured());
+}
+
+test "init runs once after the top level" {
+    const m = noka_machine_new() orelse return error.OutOfMemory;
+    defer noka_machine_free(m);
+    io.beginCapture();
+    defer io.endCapture();
+
+    try testing.expectEqual(Status.finished, evalIn(m, "n : 1\nfn init()\nn = n * 10\nend\nn = n + 1"));
+    try testing.expectEqual(Status.finished, evalIn(m, "n"));
+    try testing.expectEqualStrings("2\n20\n", io.captured());
+}
+
+test "tick and draw run once per call" {
+    const m = noka_machine_new() orelse return error.OutOfMemory;
+    defer noka_machine_free(m);
+    io.beginCapture();
+    defer io.endCapture();
+
+    try testing.expectEqual(Status.running, evalIn(m, "ticks : 0\ndraws : 0\nfn tick() ticks = ticks + 1\nfn draw() draws = draws + 1"));
+    try testing.expectEqual(Status.running, noka_tick(m));
+    try testing.expectEqual(Status.running, noka_tick(m));
+    try testing.expectEqual(Status.running, noka_draw(m));
+    try testing.expectEqual(Status.running, evalIn(m, "[ticks, draws]"));
+    try testing.expectEqualStrings("nil\n[2, 1]\n", io.captured());
+}
+
+test "a panic inside tick fails the machine" {
+    const m = noka_machine_new() orelse return error.OutOfMemory;
+    defer noka_machine_free(m);
+    io.beginCapture();
+    defer io.endCapture();
+
+    try testing.expectEqual(Status.running, evalIn(m, "fn tick() 1 + nil"));
+    try testing.expectEqual(Status.failed, noka_tick(m));
+    try testing.expectEqual(Status.failed, noka_draw(m));
+    try testing.expectEqualStrings("type", noka_report(m)[0..4]);
+}
+
+test "a lifecycle function's parameters are nil" {
+    const m = noka_machine_new() orelse return error.OutOfMemory;
+    defer noka_machine_free(m);
+    io.beginCapture();
+    defer io.endCapture();
+
+    try testing.expectEqual(Status.running, evalIn(m, "seen : 0\nfn tick(a, b) seen = [a, b]"));
+    try testing.expectEqual(Status.running, noka_tick(m));
+    try testing.expectEqual(Status.running, evalIn(m, "seen"));
+    try testing.expectEqualStrings("nil\n[nil, nil]\n", io.captured());
+}
+
+test "a collection during a call keeps every frame's values" {
+    // The inner loop fills the heap with garbage while each caller holds a string in a local.
+    try expectOutput(
+        \\fn churn()
+        \\  i : 0
+        \\  while i < 10000
+        \\    junk : "ab" + "cd"
+        \\    i = i + 1
+        \\  end
+        \\end
+        \\fn inner(s)
+        \\  t : s + "2"
+        \\  churn()
+        \\  t
+        \\end
+        \\fn outer()
+        \\  s : "x" + "1"
+        \\  [s, inner(s)]
+        \\end
+        \\outer()
+    , "[\"x1\", \"x12\"]");
 }
