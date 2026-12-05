@@ -257,7 +257,7 @@ pub const Compiler = struct {
         // A call puts the function in slot 0 and its arguments above it.
         self.stack_height = 1;
         _ = self.declareSynthetic();
-        func.arity = self.parameters();
+        self.parameters(func);
         self.max_height = self.stack_height;
 
         if (self.match(.newline)) {
@@ -274,24 +274,73 @@ pub const Compiler = struct {
         self.emitConstant(.{ .function = ref });
     }
 
-    /// Declares the parameter list at `current` as locals, and returns how many there are.
-    fn parameters(self: *Compiler) u8 {
+    /// Declares the parameter list at `current` as locals, and stores its shape in `func`.
+    fn parameters(self: *Compiler, func: *functions.Function) void {
+        const total = self.countParameters();
         self.consume(.paren_left, "expected '(' before parameters");
-        var count: u8 = 0;
         while (!self.check(.paren_right) and !self.check(.eof)) {
-            if (count == std.math.maxInt(u8)) {
-                self.errorAtCurrent("too many parameters");
-                return count;
+            if (func.arity == std.math.maxInt(u8)) return self.errorAtCurrent("too many parameters");
+
+            const rest = self.match(.star);
+            if (rest) {
+                if (func.rest != functions.no_rest) self.errorAtPrevious("only one rest parameter");
+                func.rest = func.arity;
             }
+
             self.consume(.identifier, "expected parameter name");
             self.stack_height += 1;
             self.declareLocal(self.previous, .mutable);
-            count += 1;
+            const slot: u8 = @intCast(self.stack_height - 1);
+            func.arity += 1;
+
+            // `?` only documents that the parameter is optional (since all documents are technically optional).
+            if (!self.match(.question) and self.match(.colon)) {
+                if (rest) self.errorAtPrevious("a rest parameter can't have a default");
+                self.parameterDefault(slot, total);
+            }
 
             if (!self.match(.comma)) break;
         }
         self.consume(.paren_right, "expected ')' after parameters");
-        return count;
+    }
+
+    fn countParameters(self: *Compiler) u8 {
+        const start = self.save();
+        defer self.restore(start);
+
+        var count: usize = 0;
+        var depth: usize = 0;
+        // Whether the token at `current` starts a parameter, if it's not the closing ')'.
+        var starts = false;
+        while (!self.check(.eof)) {
+            const t = self.current.type;
+            if (starts and t != .paren_right) count += 1;
+            starts = (depth == 0 and t == .paren_left) or (depth == 1 and t == .comma);
+
+            if (opensBracket(t)) depth += 1;
+            if (closesBracket(t)) depth -= 1;
+            self.advance();
+            if (depth == 0) break;
+        }
+        return @intCast(@min(count, std.math.maxInt(u8)));
+    }
+
+    /// Emits code that replaces a nil parameter in `slot` with the default at `current`.
+    /// This code runs once a call has put all `total` parameters on the stack, so it's compiled
+    /// as if they're all there.
+    fn parameterDefault(self: *Compiler, slot: u8, total: u8) void {
+        const declared = self.stack_height;
+        self.stack_height = 1 + @as(i16, total);
+
+        self.emitOpByte(.get_local, slot);
+        const end = self.emitJump(.jump_if_not_nil);
+        self.emitOp(.pop);
+        self.expression();
+        self.emitOpByte(.set_local, slot);
+        self.patchJump(end);
+        self.emitOp(.pop);
+
+        self.stack_height = declared;
     }
 
     fn saveBody(self: *Compiler) Body {
@@ -842,10 +891,13 @@ pub const Compiler = struct {
                 self.errorAtCurrent("too many arguments");
                 return count;
             }
-            self.expression();
+            // A skipped argument is nil, so its parameter gets its default.
+            const skipped = self.check(.comma);
+            if (skipped) self.emitOp(.nil) else self.expression();
             count += 1;
 
             if (!self.match(.comma)) break;
+            if (skipped and self.check(.paren_right)) self.errorAtCurrent("expected argument after skipped argument");
         }
         self.consume(.paren_right, "expected ')' after arguments");
         return count;

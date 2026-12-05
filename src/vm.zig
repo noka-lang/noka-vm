@@ -818,15 +818,45 @@ const VM = struct {
             return self.runtimeError(.stack_overflow, "more than {d} stack slots", .{memory.stack_slots});
         }
 
-        // Missing arguments are nil, extra ones are dropped.
         const top = base + 1 + function.arity;
-        if (self.sp < top) @memset(self.stack[self.sp..top], .nil);
+        if (function.rest != functions.no_rest) {
+            if (!self.bindRest(function, base, argc)) return false;
+        } else if (self.sp < top) {
+            // Missing arguments are nil, extra ones are dropped.
+            @memset(self.stack[self.sp..top], .nil);
+        }
         self.sp = top;
 
         self.frames[self.frame_count] = .{ .ip = @intCast(self.ip), .base = @intCast(self.base) };
         self.frame_count += 1;
         self.base = base;
         self.ip = function.code;
+        return true;
+    }
+
+    /// Lays out the `argc` arguments above `base` for a function with a rest paramter. Parameters
+    /// before the rest take arguments from the start, parameters after it take what's left from
+    /// the end, and the rest collects the arguments in between. Parameters left without one are
+    /// nil.
+    fn bindRest(self: *VM, function: *const functions.Function, base: usize, argc: u8) bool {
+        const before: usize = function.rest;
+        const after: usize = function.arity - before - 1;
+        const given_before = @min(argc, before);
+        const given_after = @min(argc - given_before, after);
+        const collected: u32 = @intCast(argc - given_before - given_after);
+
+        // Reserving can collect, which updates the arguments on the stack.
+        if (!self.reserve(arrays.bytes(collected))) return self.runtimeError(.oom, "out of memory", .{});
+        const heap = &self.machine.heap;
+        const rest = arrays.alloc(heap, collected).?;
+
+        const args = self.stack[base + 1 ..];
+        @memcpy(arrays.items(heap, rest), args[before..][0..collected]);
+        @memmove(args[before + 1 + after - given_after ..][0..given_after], args[before + collected ..][0..given_after]);
+
+        @memset(args[given_before..before], .nil);
+        args[before] = .{ .array = rest };
+        @memset(args[before + 1 ..][0 .. after - given_after], .nil);
         return true;
     }
 
@@ -891,6 +921,11 @@ fn expectOutput(source: []const u8, expected: []const u8) !void {
     var report: Report = .{};
     const code = interpretSource(source, &report);
 
+    // A failed program prints nothing, so show why it failed instead of an empty output.
+    if (code == .failed) {
+        std.debug.print("program failed:\n{s}\n", .{report.text()});
+        return error.TestUnexpectedResult;
+    }
     try testing.expectEqualStrings(expected, std.mem.trimEnd(u8, io.captured(), "\n"));
     try testing.expectEqual(Status.finished, code);
 }
@@ -2535,4 +2570,43 @@ test "a collection during a call keeps every frame's values" {
         \\end
         \\outer()
     , "[\"x1\", \"x12\"]");
+}
+
+test "parameter defaults" {
+    try expectOutput("fn box(x, y, w: 8, h: 8) [x, y, w, h]\n[box(1, 2), box(1, 2, 3, 4)]", "[[1, 2, 8, 8], [1, 2, 3, 4]]");
+    try expectOutput("fn f(a: 5) a\nf(nil)", "5");
+    try expectOutput("fn f(a, b: a * 2) [a, b]\nf(3)", "[3, 6]");
+    try expectOutput("n : 0\nfn f(a: n = n + 1) a\n[f(), f(), f(9), n]", "[1, 2, 9, 2]");
+    try expectOutput("fn f(a?, b?) [a, b]\nf(1)", "[1, nil]");
+    try expectOutput("fn f(a, b: case a\n1 -> \"one\"\n_ -> \"many\"\nend, c) [a, b, c]\n[f(1), f(2, nil, 3)]", "[[1, \"one\", nil], [2, \"many\", 3]]");
+    try expectOutput("fn f(g: fn(x) x * 2) g(4)\nf()", "8");
+    try expectOutput("f : fn(a: 1) a\nf()", "1");
+}
+
+test "skipped arguments" {
+    try expectOutput("fn foo(a, b, c, d: 10) [a, b, c, d]\nfoo(1, , 3)", "[1, nil, 3, 10]");
+    try expectOutput("fn foo(a, b, c, d: 10) [a, b, c, d]\nfoo(1, , , 4)", "[1, nil, nil, 4]");
+    try expectOutput("fn f(a: 1, b) [a, b]\nf(, 2)", "[1, 2]");
+    try expectOutput("fn f(a, b) [a, b]\nf(1, 2, )", "[1, 2]");
+    try expectFailure("fn f(a, b) a\nf(1, , )", .compile, "at ')': expected argument after skipped argument");
+    try expectFailure("fn f(a) a\nf(, )", .compile, "at ')': expected argument after skipped argument");
+}
+
+test "rest parameters" {
+    try expectOutput("fn f(first, *rest) [first, rest]\nf(1, 2, 3, 4)", "[1, [2, 3, 4]]");
+    try expectOutput("fn f(*all) all\n[f(), f(1, 2)]", "[[], [1, 2]]");
+    try expectOutput("fn f(*front, last) [front, last]\nf(1, 2, 3)", "[[1, 2], 3]");
+    try expectOutput("fn f(a, *mid, y, z) [a, mid, y, z]\nf(1, 2, 3, 4, 5)", "[1, [2, 3], 4, 5]");
+    try expectOutput("fn f(a, *mid, z) [a, mid, z]\nf(1, 2)", "[1, [], 2]");
+    try expectOutput("fn f(a, *mid, z) [a, mid, z]\nf(1)", "[1, [], nil]");
+    try expectOutput("fn f(a, *r, y, z) [a, r, y, z]\nf(1, 2)", "[1, [], nil, 2]");
+    try expectOutput("fn f(a, b, *r) [a, b, r]\nf()", "[nil, nil, []]");
+    try expectOutput("fn f(a, *r, z: 9) [a, r, z]\n[f(1), f(1, 2, 3)]", "[[1, [], 9], [1, [2], 3]]");
+    try expectOutput("fn f(a, *r) r\nf(1, , 3)", "[nil, 3]");
+    try expectFailure("fn f(*a, *b) a", .compile, "at '*': only one rest parameter");
+    try expectFailure("fn f(*r: []) r", .compile, "at ':': a rest parameter can't have a default");
+}
+
+test "a rest parameter's array survives a collection" {
+    try expectOutput("fn f(*r)\ni : 0\nwhile i < 10000\njunk : \"ab\" + \"cd\"\ni = i + 1\nend\nr\nend\nf(\"x\" + \"y\", 2)", "[\"xy\", 2]");
 }

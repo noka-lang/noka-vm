@@ -1281,7 +1281,7 @@ box(10, 20, 16, 16)    // x=10, y=20, w=16, h=16
 
 Extra arguments are ignored unless a rest parameter collects them. So a callback that declares fewer parameters than it's called with simply doesn't receive the rest: `each` and `filter` always pass `(v, i)`, and `fn(v) v * 2` works.
 
-Default expressions are evaluated on every call, and may refer to earlier parameters: `fn f(a, b: a * 2)`.
+Default expressions are evaluated on every call, and may refer to earlier parameters: `fn f(a, b: a * 2)`. A default always replaces a `nil` argument.
 
 ### Labelled Arguments
 
@@ -1316,7 +1316,7 @@ Skips are only for interior gaps. To omit trailing arguments, just don't pass th
 
 ### Rest Parameters
 
-A `*` prefix on a parameter collects remaining arguments into an array. Rest may appear in any position, at most one per parameter list. Parameters before `*rest` bind positionally from the start; parameters after it bind positionally from the end.
+A `*` prefix on a parameter collects remaining arguments into an array. Rest may appear in any position, at most one per parameter list. Parameters before `*rest` bind positionally from the start; parameters after it bind positionally from the end. With too few arguments, the parameters before the rest take them first, the rest is empty, and the parameters after it take what's left. Parameters left without an argument are `nil`
 
 ```
 fn sum(first, *rest)
@@ -1328,6 +1328,12 @@ fn sum(first, *rest)
 end
 
 sum(1, 2, 3, 4)    // 10
+
+fn f(a, *mid, z)
+  [a, mid, z]
+end
+
+f(1)    // [1, [], nil]
 ```
 
 ### Closures
