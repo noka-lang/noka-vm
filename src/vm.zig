@@ -642,11 +642,10 @@ const VM = struct {
                 },
                 .array_rest => {
                     const before = self.readByte();
-                    const after = self.readByte();
                     const heap = &self.machine.heap;
 
                     const len = arrays.items(heap, self.peek(0).array).len;
-                    const n: u32 = @intCast(len -| before -| after);
+                    const n: u32 = @intCast(len -| before);
                     if (!self.reserve(arrays.bytes(n))) return self.runtimeError(.oom, "out of memory", .{});
 
                     // Reserving can collect, which moves the source.
@@ -819,7 +818,7 @@ const VM = struct {
         }
 
         const top = base + 1 + function.arity;
-        if (function.rest != functions.no_rest) {
+        if (function.rest) {
             if (!self.bindRest(function, base, argc)) return false;
         } else if (self.sp < top) {
             // Missing arguments are nil, extra ones are dropped.
@@ -834,16 +833,13 @@ const VM = struct {
         return true;
     }
 
-    /// Lays out the `argc` arguments above `base` for a function with a rest paramter. Parameters
-    /// before the rest take arguments from the start, parameters after it take what's left from
-    /// the end, and the rest collects the arguments in between. Parameters left without one are
-    /// nil.
+    /// Lays out the `argc` arguments above `base` for a function with a rest paramter. The
+    /// parameters before the rest take arguments from the dtart, and the rest collects the others.
+    /// Parameters left without one are nil.
     fn bindRest(self: *VM, function: *const functions.Function, base: usize, argc: u8) bool {
-        const before: usize = function.rest;
-        const after: usize = function.arity - before - 1;
-        const given_before = @min(argc, before);
-        const given_after = @min(argc - given_before, after);
-        const collected: u32 = @intCast(argc - given_before - given_after);
+        const before: usize = function.arity - 1;
+        const given = @min(argc, before);
+        const collected: u32 = @intCast(argc - given);
 
         // Reserving can collect, which updates the arguments on the stack.
         if (!self.reserve(arrays.bytes(collected))) return self.runtimeError(.oom, "out of memory", .{});
@@ -852,11 +848,9 @@ const VM = struct {
 
         const args = self.stack[base + 1 ..];
         @memcpy(arrays.items(heap, rest), args[before..][0..collected]);
-        @memmove(args[before + 1 + after - given_after ..][0..given_after], args[before + collected ..][0..given_after]);
 
-        @memset(args[given_before..before], .nil);
+        @memset(args[given..before], .nil);
         args[before] = .{ .array = rest };
-        @memset(args[before + 1 ..][0 .. after - given_after], .nil);
         return true;
     }
 
@@ -1793,16 +1787,15 @@ test "array destructuring panics on short or wrong sources" {
 
 test "array rest" {
     try expectOutput("[first, *rest] : [1, 2, 3, 4, 5]\n[first, rest]", "[1, [2, 3, 4, 5]]");
-    try expectOutput("[*front, last] : [1, 2, 3]\n[front, last]", "[[1, 2], 3]");
-    try expectOutput("[a, *mid, y, z] : [1, 2, 3, 4, 5]\n[a, mid, y, z]", "[1, [2, 3], 4, 5]");
-    try expectOutput("[a, *mid, z] : [1, 2]\n[a, mid, z]", "[1, [], 2]");
     try expectOutput("[*all] : [1, 2]\nall", "[1, 2]");
     try expectOutput("[*all] : []\nall", "[]");
-    try expectOutput("[_, *r, _] : [1, 2, 3]\nr", "[2]");
+    try expectOutput("[_, *r] : [1, 2, 3]\nr", "[2, 3]");
+    try expectOutput("[a, *r,] : [1]\n[a, r]", "[1, []]");
     try expectOutput("src : [1, 2]\n[*copy] : src\ncopy[1] = 9\nsrc", "[1, 2]");
     try expectOutput("do\n[a, *r] : [1, 2]\nr\nend", "[2]");
-    try expectFailure("[a, *mid, z] : [1]", .index, "array pattern expected at least 2 elements, got 1");
-    try expectFailure("[*a, *b] : [1]", .compile, "at '*': only one rest element per pattern");
+    try expectFailure("[a, b, *r] : [1]", .index, "array pattern expected at least 2 elements, got 1");
+    try expectFailure("[*front, last] : [1]", .compile, "at 'last': a rest element must be last");
+    try expectFailure("[*a, *b] : [1]", .compile, "at '*': a rest element must be last");
     try expectFailure("[*1] : [1]", .compile, "at '1': expected name after '*'");
 }
 
@@ -1829,11 +1822,12 @@ test "object destructuring" {
 
 test "object rest" {
     try expectOutput("{name, *rest} : {name: \"noka\", ver: 2, id: 5}\nrest", "{ver: 2, id: 5}");
-    try expectOutput("{*rest, id} : {name: \"noka\", ver: 2, id: 5}\n[rest, id]", "[{name: \"noka\", ver: 2}, 5]");
     try expectOutput("{*all} : {a: 1}\nall", "{a: 1}");
     try expectOutput("{*none} : {}\nnone", "{}");
     try expectOutput("src : {a: 1}\n{*copy} : src\ncopy.a = 9\nsrc", "{a: 1}");
-    try expectFailure("{*a, *b} : {}", .compile, "at '*': only one rest element per pattern");
+    try expectOutput("{a, *r,} : {a: 1, b: 2}\nr", "{b: 2}");
+    try expectFailure("{*rest, id} : {id: 5}", .compile, "at 'id': a rest element must be last");
+    try expectFailure("{*a, *b} : {}", .compile, "at '*': a rest element must be last");
 }
 
 test "an object rest can move the object it copies from" {
@@ -1855,7 +1849,6 @@ test "destructuring defaults" {
     try expectOutput("{a ?? false or 4} : {}\na", "4");
     try expectOutput("[a ?? false or true] : [false]\na", "false");
     try expectFailure("[a ?? 0, b] : [nil]", .index, "array pattern expected at least 2 elements, got 1");
-    try expectFailure("[*r, a ?? 0] : [1]", .compile, "at '0': elements after a rest can't have defaults");
 }
 
 test "nested patterns" {
@@ -1889,7 +1882,6 @@ test "a default can use a name bound earlier in the pattern" {
     try expectOutput("{pos: [x, y ?? x]} : {pos: [3]}\ny", "3");
     try expectOutput("a : 5\nb : 0\n[a, b ?? a] = [1]\nb", "1");
     try expectOutput("do\na : 5\nb : 0\n[a, b ?? a] = [1]\nb\nend", "1");
-    try expectFailure("{*r, a ?? r} : {b: 1}", .undefined, "undefined variable 'r'");
 }
 
 test "an error before or inside a pattern's source is reported" {
@@ -2583,27 +2575,23 @@ test "parameter defaults" {
     try expectOutput("f : fn(a: 1) a\nf()", "1");
 }
 
-test "skipped arguments" {
-    try expectOutput("fn foo(a, b, c, d: 10) [a, b, c, d]\nfoo(1, , 3)", "[1, nil, 3, 10]");
-    try expectOutput("fn foo(a, b, c, d: 10) [a, b, c, d]\nfoo(1, , , 4)", "[1, nil, nil, 4]");
-    try expectOutput("fn f(a: 1, b) [a, b]\nf(, 2)", "[1, 2]");
+test "nil arguments get defaults" {
+    try expectOutput("fn foo(a, b, c, d: 10) [a, b, c, d]\nfoo(1, nil, 3)", "[1, nil, 3, 10]");
+    try expectOutput("fn f(a: 1, b) [a, b]\nf(nil, 2)", "[1, 2]");
     try expectOutput("fn f(a, b) [a, b]\nf(1, 2, )", "[1, 2]");
-    try expectFailure("fn f(a, b) a\nf(1, , )", .compile, "at ')': expected argument after skipped argument");
-    try expectFailure("fn f(a) a\nf(, )", .compile, "at ')': expected argument after skipped argument");
+    try expectFailure("fn f(a, b) a\nf(1, , 3)", .compile, "at ',': expected expression");
+    try expectFailure("fn f(a) a\nf(, 1)", .compile, "at ',': expected expression");
 }
 
 test "rest parameters" {
     try expectOutput("fn f(first, *rest) [first, rest]\nf(1, 2, 3, 4)", "[1, [2, 3, 4]]");
     try expectOutput("fn f(*all) all\n[f(), f(1, 2)]", "[[], [1, 2]]");
-    try expectOutput("fn f(*front, last) [front, last]\nf(1, 2, 3)", "[[1, 2], 3]");
-    try expectOutput("fn f(a, *mid, y, z) [a, mid, y, z]\nf(1, 2, 3, 4, 5)", "[1, [2, 3], 4, 5]");
-    try expectOutput("fn f(a, *mid, z) [a, mid, z]\nf(1, 2)", "[1, [], 2]");
-    try expectOutput("fn f(a, *mid, z) [a, mid, z]\nf(1)", "[1, [], nil]");
-    try expectOutput("fn f(a, *r, y, z) [a, r, y, z]\nf(1, 2)", "[1, [], nil, 2]");
     try expectOutput("fn f(a, b, *r) [a, b, r]\nf()", "[nil, nil, []]");
-    try expectOutput("fn f(a, *r, z: 9) [a, r, z]\n[f(1), f(1, 2, 3)]", "[[1, [], 9], [1, [2], 3]]");
-    try expectOutput("fn f(a, *r) r\nf(1, , 3)", "[nil, 3]");
-    try expectFailure("fn f(*a, *b) a", .compile, "at '*': only one rest parameter");
+    try expectOutput("fn f(a: 9, *r) [a, r]\n[f(), f(1, 2, 3)]", "[[9, []], [1, [2, 3]]]");
+    try expectOutput("fn f(a, *r,) r\nf(1, 2)", "[2]");
+    try expectFailure("fn f(*front, last) last", .compile, "at 'last': a rest parameter must be last");
+    try expectFailure("fn f(a, *r, z: 9) z", .compile, "at 'z': a rest parameter must be last");
+    try expectFailure("fn f(*a, *b) a", .compile, "at '*': a rest parameter must be last");
     try expectFailure("fn f(*r: []) r", .compile, "at ':': a rest parameter can't have a default");
 }
 

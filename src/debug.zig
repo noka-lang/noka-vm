@@ -25,7 +25,7 @@ pub fn disassembleInstruction(m: io.Handle, heap: *const Heap, chunk: *const Chu
         .add => simpleInstruction(m, "OP_ADD", offset),
         .array => byteInstruction(m, "OP_ARRAY", chunk, offset),
         .array_append => byteInstruction(m, "OP_ARRAY_APPEND", chunk, offset),
-        .array_rest => twoByteInstruction(m, "OP_ARRAY_REST", chunk, offset),
+        .array_rest => byteInstruction(m, "OP_ARRAY_REST", chunk, offset),
         .array_spread => simpleInstruction(m, "OP_ARRAY_SPREAD", offset),
         .band => simpleInstruction(m, "OP_BAND", offset),
         .bnot => simpleInstruction(m, "OP_BNOT", offset),
@@ -86,11 +86,6 @@ pub fn disassembleInstruction(m: io.Handle, heap: *const Heap, chunk: *const Chu
 fn byteInstruction(m: io.Handle, name: []const u8, chunk: *const Chunk, offset: usize) usize {
     io.printf(m, "{s} {d}\n", .{ name, chunk.code[offset + 1] });
     return offset + 2;
-}
-
-fn twoByteInstruction(m: io.Handle, name: []const u8, chunk: *const Chunk, offset: usize) usize {
-    io.printf(m, "{s} {d} {d}\n", .{ name, chunk.code[offset + 1], chunk.code[offset + 2] });
-    return offset + 3;
 }
 
 fn shortInstruction(m: io.Handle, name: []const u8, chunk: *const Chunk, offset: usize) usize {

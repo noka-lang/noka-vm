@@ -7,9 +7,6 @@ const heap_mod = @import("heap.zig");
 const Heap = heap_mod.Heap;
 const Ref = heap_mod.Ref;
 
-/// `Function.rest` when the function has no rest parameter.
-pub const no_rest = 255;
-
 pub const Function = extern struct {
     header: heap_mod.Header,
     /// Where the body starts in CODE.
@@ -18,8 +15,8 @@ pub const Function = extern struct {
     slots: u16 = 0,
     /// How many parameters there are, counting the rest parameter.
     arity: u8 = 0,
-    /// The position of the rest parameter, or `no_rest`.
-    rest: u8 = no_rest,
+    /// Whether the last parameter is a rest parameter.
+    rest: bool = false,
     /// The function's name as a string, or `heap_mod.none` if it's anonymous.
     name: Ref,
 };

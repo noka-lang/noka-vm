@@ -539,7 +539,7 @@ obj_pat        = IDENTIFIER [ "??" expression ]
 
 Patterns nest freely. The same pattern syntax is reused in function parameters (`fn foo({x, y})`) and for-in loops (`for {name} in people`).
 
-A `*rest` element collects whatever slots are not bound by the other elements. It may appear in any position within an `array_pattern`, `object_pattern`, or `params` list (at most one per pattern). Elements before `*rest` bind positionally from the start; elements after it bind positionally from the end (for arrays) or by name (for objects). An element after an array `*rest` can't have a `??` default (compile error).
+A `*rest` element collects whatever slots the other elements don't bind. It must be the last element of an `array_pattern`, `object_pattern`, or `params` list (compile error otherwise).
 
 ### Expression Grammar (Precedence: lowest to highest)
 
@@ -580,7 +580,7 @@ chain_op       = "." field_name          // field access
                | "?(" args ")"           // optional call
 field_name     = IDENTIFIER | keyword
 args           = [ arg { "," arg } [ "," ] ]
-arg            = expression | IDENTIFIER ":" expression | <empty>
+arg            = expression
 primary        = NUMBER | STRING | "true" | "false" | "nil" | "_"
                | "this" | IDENTIFIER | "(" expression ")"
                | block_expr | array_literal
@@ -1281,42 +1281,13 @@ box(10, 20, 16, 16)    // x=10, y=20, w=16, h=16
 
 Extra arguments are ignored unless a rest parameter collects them. So a callback that declares fewer parameters than it's called with simply doesn't receive the rest: `each` and `filter` always pass `(v, i)`, and `fn(v) v * 2` works.
 
-Default expressions are evaluated on every call, and may refer to earlier parameters: `fn f(a, b: a * 2)`. A default always replaces a `nil` argument.
+Default expressions are evaluated on every call, and may refer to earlier parameters: `fn f(a, b: a * 2)`. A default always replaces a `nil` argument, so passing `nil` gives a parameter its default: `box(10, 20, nil, 16)` gives `w = 8` and `h = 16`.
 
-### Labelled Arguments
-
-Arguments can be passed by name using `name: value` syntax at the call site. Unlabelled arguments must come **before** labelled arguments.
-
-```
-fn box(x, y, w: 8, h: 8)
-  rectf(x, y, w, h)
-end
-
-box(10, 20, w: 16)    // x=10, y=20, w=16, h=8
-box(10, 20, h: 16)    // x=10, y=20, w=8, h=16
-```
-
-Providing the same argument both positionally and by label panics with kind `"args"`, and so does a label that names no parameter ("unknown parameter `wdth`"). Built-ins accept labels using their documented parameter names: `rectf(x, y, h: 16)`.
-
-### Skipping Positional Arguments
-
-Use an empty slot (adjacent commas) to skip a positional argument, which receives its default value (`nil` or the declared default).
-
-```
-fn foo(a, b, c, d: 10)
-  ...
-end
-
-foo(1, , 3)       // a=1, b=nil, c=3, d=10
-foo(1, , , 4)     // a=1, b=nil, c=nil, d=4
-foo(1, , c: 3)    // a=1, b=nil, c=3, d=10
-```
-
-Skips are only for interior gaps. To omit trailing arguments, just don't pass them.
+Arguments are always matched to parameters by position. To pass named options, pass an object to a [pattern parameter](#in-function-parameters).
 
 ### Rest Parameters
 
-A `*` prefix on a parameter collects remaining arguments into an array. Rest may appear in any position, at most one per parameter list. Parameters before `*rest` bind positionally from the start; parameters after it bind positionally from the end. With too few arguments, the parameters before the rest take them first, the rest is empty, and the parameters after it take what's left. Parameters left without an argument are `nil`
+A `*` prefix on the last parameter collects the remaining arguments into an array, which is empty when none are left. A rest parameter anywhere else is a compile error.
 
 ```
 fn sum(first, *rest)
@@ -1328,12 +1299,7 @@ fn sum(first, *rest)
 end
 
 sum(1, 2, 3, 4)    // 10
-
-fn f(a, *mid, z)
-  [a, mid, z]
-end
-
-f(1)    // [1, [], nil]
+sum()              // nil, since first is nil and rest is []
 ```
 
 ### Closures
@@ -1541,7 +1507,7 @@ A caught panic is an `error` whose `.data` is `{line: n}` and whose `.kind` is o
 | `"index"` | index 0, fractional index, write past `len + 1`, multi-character string write, a color outside 1 to 32, a destructured array or object missing an element or key that has no default |
 | `"frozen"` | mutating a frozen value, assigning a constant or built-in at runtime, reassigning an error's fields |
 | `"math"` | division or modulo by zero, bitwise operand or shift out of range, non-integer `for` bounds, `for` step 0, bad `rnd` bounds |
-| `"args"` | unknown label, same argument by position and by label, unknown key name |
+| `"args"` | unknown key name |
 | `"iteration"` | object keys added or removed during `for ... in` |
 | `"must_use"` | armed error dropped at scope end, or overwritten |
 | `"oom"` | heap exhausted |
@@ -1880,7 +1846,7 @@ nums : [1, 2, 3, 4, 5]
 [_, y] : pos             // ignore first element
 ```
 
-Extra values in the source are ignored. A source too short for the elements without defaults panics with `"index"`. With a rest, every element before and after it needs a value, even one with a default (because those elements can't share a value). A source that isn't an array panics with `"type"`.
+Extra values in the source are ignored. A source too short for the elements without defaults panics with `"index"`, and a rest collects `[]` when nothing is left. A source that isn't an array panics with `"type"`.
 
 ### Object Destructuring
 
@@ -1895,7 +1861,7 @@ info : {name: "noka", ver: 2, id: 5}
 {name, *rest} : info         // name = "noka", rest = {ver: 2, id: 5}
 ```
 
-Variable names must match key names (unless renamed with `:`). A missing key without a default panics with `"index"`. A key given `nil` isn't stored, so a `nil` value counts as missing. A source that isn't an object panics with `"type"`. The rest is a shallow copy of the source without the keys the pattern names, wherever the rest is written.
+Variable names must match key names (unless renamed with `:`). A missing key without a default panics with `"index"`. A key given `nil` isn't stored, so a `nil` value counts as missing. A source that isn't an object panics with `"type"`. The rest is a shallow copy of the source without the keys the pattern names.
 
 ### Defaults
 
@@ -1906,7 +1872,7 @@ Use `??` to provide default values for missing elements:
 {name, age ?? 0} : {name: "noka"}    // age = 0
 ```
 
-A default replaces any `nil` value, so `[a, b ?? 0] : [1, nil]` gives `b = 0`. It runs only when it's used. It is a whole expression up to the next `,` or closing bracket, so `{a ?? x or y}` means `a ?? (x or y)`. A default can use names bound earlier in the same pattern, as in `[a, b ?? a]`. An object rest binds after every key, wherever it's written.
+A default replaces any `nil` value, so `[a, b ?? 0] : [1, nil]` gives `b = 0`. It runs only when it's used. It is a whole expression up to the next `,` or closing bracket, so `{a ?? x or y}` means `a ?? (x or y)`. A default can use names bound earlier in the same pattern, as in `[a, b ?? a]`.
 
 ### Rename Plus Default
 
@@ -1960,8 +1926,6 @@ fn box([x, y], opts: {w: 8, h: 8})
 end
 ```
 
-Note: labelled-argument syntax at the call site (`foo(x: 5)`) is not applied through a pattern parameter. A pattern parameter is a single positional slot. The argument passed in is destructured, not labelled.
-
 ### In `for ... in`
 
 Patterns work as `for-in` loop variables:
@@ -1998,7 +1962,7 @@ All built-ins are flat globals, highlighted in azure in the editor. They are con
 - Assigning to one is an error: "cannot assign to built-in `len`".
 - Shadowing one inside a function or block is allowed.
 
-Names like `map`, `time` and `color` are therefore unavailable as top-level variables. Built-ins don't count toward a program's 1024 top-level names. Built-ins accept labelled arguments using the parameter names shown below (`rectf(x, y, h: 16)`).
+Names like `map`, `time` and `color` are therefore unavailable as top-level variables. Built-ins don't count toward a program's 1024 top-level names.
 
 ### Core
 
@@ -2392,16 +2356,15 @@ positive : filter(nums, greater(_, 0))
 sorted : sort(items, less(_, _))
 ```
 
-### Labelled Arguments
+### Default Parameters
 ```
 fn box(x, y, w: 8, h: 8)
   rectf(x, y, w, h)
 end
 
 box(10, 20)              // defaults
-box(10, 20, w: 16)       // override w
-box(10, 20, h: 16)       // override h
-box(10, , w: 4, h: 4)    // skip y
+box(10, 20, 16)          // override w
+box(10, 20, nil, 16)     // override h
 ```
 
 ### Loop Return Values

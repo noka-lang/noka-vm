@@ -282,10 +282,7 @@ pub const Compiler = struct {
             if (func.arity == std.math.maxInt(u8)) return self.errorAtCurrent("too many parameters");
 
             const rest = self.match(.star);
-            if (rest) {
-                if (func.rest != functions.no_rest) self.errorAtPrevious("only one rest parameter");
-                func.rest = func.arity;
-            }
+            func.rest = rest;
 
             self.consume(.identifier, "expected parameter name");
             self.stack_height += 1;
@@ -300,6 +297,7 @@ pub const Compiler = struct {
             }
 
             if (!self.match(.comma)) break;
+            if (rest and !self.check(.paren_right)) return self.errorAtCurrent("a rest parameter must be last");
         }
         self.consume(.paren_right, "expected ')' after parameters");
     }
@@ -422,7 +420,6 @@ pub const Compiler = struct {
     }
 
     fn arrayPattern(self: *Compiler, d: *Destructure) void {
-        const after = self.countAfterRest();
         const source: u8 = @intCast(self.stack_height - 1);
         // The minimum length is patched in once every element is known.
         self.emitOpByte(.check_array, 0);
@@ -431,47 +428,30 @@ pub const Compiler = struct {
 
         var min: u8 = 0;
         var count: u8 = 0;
-        // How many elements come before the rest, once there is one.
-        var before: ?u8 = null;
         while (!self.check(.bracket_right) and !self.check(.eof)) {
             if (self.match(.star)) {
-                if (before != null) return self.errorAtPrevious("only one rest element per pattern");
-                before = count;
-
                 self.consume(.identifier, "expected name after '*'");
                 const name = self.previous;
                 self.emitOpByte(.get_local, source);
                 self.emitOpByte(.array_rest, count);
-                self.emitByte(after);
                 self.bindValue(d, name);
-                if (!self.match(.comma)) break;
-                continue;
+
+                _ = self.match(.comma);
+                if (!self.check(.bracket_right)) return self.errorAtCurrent("a rest element must be last");
+                break;
             }
 
             if (count == std.math.maxInt(u8)) return self.errorAtCurrent("too many elements in one pattern");
             count += 1;
 
-            // Elements after the rest count back from the end, so they need the length to be at
-            // least everything around the rest.
-            var at: f64 = @floatFromInt(count);
-            var needs: u8 = count;
-            if (before) |b| {
-                at = -@as(f64, @floatFromInt(after - (count - b) + 1));
-                needs = b + after;
-            }
-
             if (self.match(.underscore)) {
-                min = needs;
+                min = count;
             } else {
                 self.emitOpByte(.get_local, source);
-                self.emitConstant(.{ .number = at });
+                self.emitConstant(.{ .number = @floatFromInt(count) });
                 self.emitOp(.get_index);
 
-                if (!self.patternTarget(d, null)) {
-                    min = needs;
-                } else if (before != null) {
-                    return self.errorAtPrevious("elements after a rest can't have defaults");
-                }
+                if (!self.patternTarget(d, null)) min = count;
             }
 
             if (!self.match(.comma)) break;
@@ -479,34 +459,6 @@ pub const Compiler = struct {
         self.consume(.bracket_right, "expected ']' after pattern");
 
         self.chunk.code[min_at] = min;
-    }
-
-    /// Counts the elements after the rest in the array pattern at `current`, or 0 if it has no rest.
-    fn countAfterRest(self: *Compiler) u8 {
-        const start = self.save();
-        defer self.restore(start);
-
-        var after: ?u8 = null;
-        var depth: usize = 0;
-        var starts_element = true;
-        while (!self.check(.eof)) : (self.advance()) {
-            if (depth == 0 and starts_element and !self.check(.bracket_right)) {
-                if (after) |n| {
-                    after = n +| 1;
-                } else if (self.check(.star)) {
-                    after = 0;
-                }
-            }
-
-            starts_element = depth == 0 and self.check(.comma);
-            if (opensBracket(self.current.type)) depth += 1;
-            if (closesBracket(self.current.type)) {
-                if (depth == 0) break;
-                depth -= 1;
-            }
-        }
-
-        return after orelse 0;
     }
 
     fn objectPattern(self: *Compiler, d: *Destructure) void {
@@ -519,11 +471,12 @@ pub const Compiler = struct {
         var rest: ?Token = null;
         while (!self.check(.curly_right) and !self.check(.eof)) {
             if (self.match(.star)) {
-                if (rest != null) return self.errorAtPrevious("only one rest element per pattern");
                 self.consume(.identifier, "expected name after '*'");
                 rest = self.previous;
-                if (!self.match(.comma)) break;
-                continue;
+
+                _ = self.match(.comma);
+                if (!self.check(.curly_right)) return self.errorAtCurrent("a rest element must be last");
+                break;
             }
 
             if (count == object_keys_max) return self.errorAtCurrent("too many keys in one pattern");
@@ -556,7 +509,7 @@ pub const Compiler = struct {
         }
         self.consume(.curly_right, "expected '}' after pattern");
 
-        // The rest can be written anywhere, but must have every key the pattern names.
+        // The rest is bound last, since it must have every key the pattern names.
         if (rest) |name| {
             self.emitOpByte(.get_local, source);
             for (keys[0..count]) |key| self.emitConstant(.{ .string = key });
@@ -891,13 +844,10 @@ pub const Compiler = struct {
                 self.errorAtCurrent("too many arguments");
                 return count;
             }
-            // A skipped argument is nil, so its parameter gets its default.
-            const skipped = self.check(.comma);
-            if (skipped) self.emitOp(.nil) else self.expression();
+            self.expression();
             count += 1;
 
             if (!self.match(.comma)) break;
-            if (skipped and self.check(.paren_right)) self.errorAtCurrent("expected argument after skipped argument");
         }
         self.consume(.paren_right, "expected ')' after arguments");
         return count;
