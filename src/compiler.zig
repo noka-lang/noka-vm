@@ -66,6 +66,10 @@ pub const Compiler = struct {
     loop: ?*Loop = null,
     /// The function being compiled, or null at top level.
     compiling: ?Ref = null,
+    /// The variables the function being compiled captures.
+    captures: Captures = .{},
+    /// The state of the function around the one being compiled, or null at the top level.
+    enclosing: ?*Body = null,
 
     /// Jumps out of the optional accesses in the chains being compiled, innermost chain last.
     chain_jumps: [chain_jump_max]usize = undefined,
@@ -85,6 +89,31 @@ pub const Compiler = struct {
         mut: Mutability,
     };
 
+    /// How a closure finds one variable it captures: a local of the function it's made in, or an
+    /// upvalue of that function.
+    const Capture = struct {
+        index: u8,
+        local: bool,
+        mut: Mutability,
+    };
+
+    const Captures = struct {
+        items: [std.math.maxInt(u8)]Capture = undefined,
+        count: u8 = 0,
+
+        /// Returns the upvalue index of `capture`, adding it if it's new.
+        fn add(self: *Captures, capture: Capture) error{TooMany}!u8 {
+            for (self.items[0..self.count], 0..) |existing, i| {
+                if (existing.index == capture.index and existing.local == capture.local) return @intCast(i);
+            }
+            if (self.count == self.items.len) return error.TooMany;
+
+            self.items[self.count] = capture;
+            self.count += 1;
+            return self.count - 1;
+        }
+    };
+
     const Loop = struct {
         enclosing: ?*Loop,
         start: usize,
@@ -102,6 +131,20 @@ pub const Compiler = struct {
         max_height: i16,
         loop: ?*Loop,
         compiling: ?Ref,
+        captures: Captures,
+        enclosing: ?*Body,
+
+        /// Returns how a function directly inside this one captures `name`, or null if `name`
+        /// isn't a local here or in any function around this one.
+        fn capture(self: *Body, name: Token) error{TooMany}!?Capture {
+            if (findLocal(self.locals[0..self.local_count], name)) |local| {
+                return .{ .index = local.slot, .local = true, .mut = local.mut };
+            }
+
+            const outer = self.enclosing orelse return null;
+            const c = try outer.capture(name) orelse return null;
+            return .{ .index = try self.captures.add(c), .local = false, .mut = c.mut };
+        }
     };
 
     /// A position in the source to come back to.
@@ -199,12 +242,19 @@ pub const Compiler = struct {
     }
 
     fn resolveLocal(self: *Compiler, name: Token) ?Local {
-        var i = self.local_count;
-        while (i > 0) {
-            i -= 1;
-            if (std.mem.eql(u8, self.locals[i].name.lexeme, name.lexeme)) return self.locals[i];
-        }
+        return findLocal(self.locals[0..self.local_count], name);
+    }
 
+    /// Returns the upvalue that captures `name` from a function around this one, or null.
+    fn resolveUpvalue(self: *Compiler, name: Token) ?Capture {
+        const outer = self.enclosing orelse return null;
+        const c = (outer.capture(name) catch return self.tooManyCaptures(name)) orelse return null;
+        const upvalue = self.captures.add(c) catch return self.tooManyCaptures(name);
+        return .{ .index = upvalue, .local = false, .mut = c.mut };
+    }
+
+    fn tooManyCaptures(self: *Compiler, name: Token) ?Capture {
+        self.errorAt(name, "too many captured variables in one function");
         return null;
     }
 
@@ -247,7 +297,9 @@ pub const Compiler = struct {
         const skip = self.emitJump(.jump);
         func.code = @intCast(self.chunk.code_count);
 
-        const outer = self.saveBody();
+        var outer = self.saveBody();
+        self.enclosing = &outer;
+        self.captures = .{};
         self.local_count = 0;
         // A body's names are locals.
         self.scope_depth = 1;
@@ -268,10 +320,20 @@ pub const Compiler = struct {
         }
         self.emitOp(.@"return");
         func.slots = @intCast(self.max_height);
+        func.upvalues = self.captures.count;
+        const captures = self.captures;
 
         self.restoreBody(outer);
         self.patchJump(skip);
-        self.emitConstant(.{ .function = ref });
+        if (captures.count == 0) return self.emitConstant(.{ .function = ref });
+
+        // A function that captures variables is wrapped in a new closure each time it's evaluated.
+        const slot = self.chunk.addConstant(.{ .function = ref }) orelse return;
+        self.emitOpWithIndex(.closure, slot);
+        for (captures.items[0..captures.count]) |c| {
+            self.emitByte(@intFromBool(c.local));
+            self.emitByte(c.index);
+        }
     }
 
     /// Declares the parameter list at `current` as locals, and stores its shape in `func`.
@@ -350,6 +412,8 @@ pub const Compiler = struct {
             .max_height = self.max_height,
             .loop = self.loop,
             .compiling = self.compiling,
+            .captures = self.captures,
+            .enclosing = self.enclosing,
         };
     }
 
@@ -361,6 +425,8 @@ pub const Compiler = struct {
         self.max_height = body.max_height;
         self.loop = body.loop;
         self.compiling = body.compiling;
+        self.captures = body.captures;
+        self.enclosing = body.enclosing;
     }
 
     /// Pops the value on top of the stack into a new global.
@@ -1307,6 +1373,7 @@ pub const Compiler = struct {
         }
 
         if (self.resolveLocal(name)) |local| return self.emitOpByte(.get_local, local.slot);
+        if (self.resolveUpvalue(name)) |upvalue| return self.emitOpByte(.get_upvalue, upvalue.index);
         if (builtins.find(name.lexeme)) |builtin| return self.emitOpByte(.get_builtin, builtin);
 
         const global = self.globalSlot(name) orelse return;
@@ -1320,6 +1387,12 @@ pub const Compiler = struct {
                 return self.errorAtFmt(name, "'{s}' is constant and cannot be reassigned", .{name.lexeme});
             }
             return self.emitOpByte(.set_local, local.slot);
+        }
+        if (self.resolveUpvalue(name)) |upvalue| {
+            if (upvalue.mut == .constant) {
+                return self.errorAtFmt(name, "'{s}' is constant and cannot be reassigned", .{name.lexeme});
+            }
+            return self.emitOpByte(.set_upvalue, upvalue.index);
         }
 
         if (builtins.find(name.lexeme) != null) {
@@ -1590,6 +1663,16 @@ pub const Compiler = struct {
     }
 };
 
+fn findLocal(locals: []const Compiler.Local, name: Token) ?Compiler.Local {
+    var i = locals.len;
+    while (i > 0) {
+        i -= 1;
+        if (std.mem.eql(u8, locals[i].name.lexeme, name.lexeme)) return locals[i];
+    }
+
+    return null;
+}
+
 fn isName(t: Token) bool {
     return t.type == .identifier or scanner_mod.keywords.has(t.lexeme);
 }
@@ -1610,12 +1693,12 @@ fn closesBracket(t: TokenType) bool {
 
 fn stackEffect(op: OpCode) i8 {
     return switch (op) {
-        .array, .constant, .false, .get_builtin, .get_global, .get_local, .nil, .object, .true => 1, // push one
+        .array, .closure, .constant, .false, .get_builtin, .get_global, .get_local, .get_upvalue, .nil, .object, .true => 1, // push one
         .array_spread, .define_const, .define_global, .pop, .print, .@"return" => -1, // pop one
         .add, .band, .bor, .bxor, .divide, .equal, .exponent, .get_index, .greater, .in, .less, .modulo, .multiply, .set_field, .shift_left, .shift_right, .subtract => -1, // pop two, push one
         .array_rest, .bnot, .get_field, .negate, .not => 0, // pop one, push one
         .set_index => -2, // pop three, push one
-        .check_array, .check_key, .check_object, .jump, .jump_if_false, .jump_if_nil, .jump_if_not_nil, .jump_if_true, .loop, .set_global, .set_local => 0, // peek
+        .check_array, .check_key, .check_object, .jump, .jump_if_false, .jump_if_nil, .jump_if_not_nil, .jump_if_true, .loop, .set_global, .set_local, .set_upvalue => 0, // peek
         .array_append, .call, .collapse, .object_rest, .object_spread => 0, // operand-dependent
         _ => 0,
     };

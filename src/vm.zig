@@ -9,8 +9,9 @@ const disc_mod = @import("disc.zig");
 const memory = @import("memory.zig");
 const builtins = @import("builtins.zig");
 const globals = @import("globals.zig");
-const Heap = @import("heap.zig").Heap;
-const Ref = @import("heap.zig").Ref;
+const heap_mod = @import("heap.zig");
+const Heap = heap_mod.Heap;
+const Ref = heap_mod.Ref;
 const strings = @import("strings.zig");
 const arrays = @import("arrays.zig");
 const objects = @import("objects.zig");
@@ -800,6 +801,31 @@ const VM = struct {
                     }
                     return true;
                 },
+                .closure => {
+                    const function = self.readConstant().function;
+                    const n = functions.get(&self.machine.heap, function).upvalues;
+                    // Reserving everything first means nothing moves while the closure is built.
+                    if (!self.reserve(functions.closureBytes(n) + n * functions.upvalue_bytes)) {
+                        return self.runtimeError(.oom, "out of memory", .{});
+                    }
+                    const heap = &self.machine.heap;
+
+                    const closure = functions.allocClosure(heap, function).?;
+                    for (heap.closureUpvalues(closure)) |*upvalue| {
+                        const local = self.readByte() == 1;
+                        const index = self.readByte();
+                        upvalue.* = if (local) self.captureUpvalue(self.base + index) else self.currentUpvalues()[index];
+                    }
+                    self.push(.{ .function = closure });
+                },
+                .get_upvalue => {
+                    const upvalue = self.currentUpvalues()[self.readByte()];
+                    self.push(self.upvalueVariable(upvalue).*);
+                },
+                .set_upvalue => {
+                    const upvalue = self.currentUpvalues()[self.readByte()];
+                    self.upvalueVariable(upvalue).* = self.peek(0);
+                },
                 _ => @panic("unknown opcode"),
             }
         }
@@ -852,6 +878,38 @@ const VM = struct {
         @memset(args[given..before], .nil);
         args[before] = .{ .array = rest };
         return true;
+    }
+
+    /// Returns the upvalues of the closure being run. A call keeps it in slot 0.
+    fn currentUpvalues(self: *VM) []Ref {
+        return self.machine.heap.closureUpvalues(self.stack[self.base].function);
+    }
+
+    /// Returns where `upvalue` keeps its variable: on the stack while open, in itself once closed.
+    fn upvalueVariable(self: *VM, upvalue: Ref) *Value {
+        const heap = &self.machine.heap;
+        const slot = heap.object(heap_mod.Upvalue, upvalue).slot;
+        if (slot == heap_mod.closed) return heap.upvalueValue(upvalue);
+        return &self.stack[slot];
+    }
+
+    /// Returns the open upvalue for stack `slot`, making one if there isn't one yet.
+    /// The caller reserves the space for it.
+    fn captureUpvalue(self: *VM, slot: usize) Ref {
+        const heap = &self.machine.heap;
+
+        // The list is sorted highest slot first, so the search can stop at the first one lower.
+        var link = &heap.open;
+        while (link.* != heap_mod.none) {
+            const upvalue = heap.object(heap_mod.Upvalue, link.*);
+            if (upvalue.slot == slot) return link.*;
+            if (upvalue.slot < slot) break;
+            link = &upvalue.next;
+        }
+
+        const created = functions.allocUpvalue(heap, @intCast(slot), link.*).?;
+        link.* = created;
+        return created;
     }
 
     /// Allocates a string of `len` bytes, collecting garbage first if the heap is full.
@@ -2597,4 +2655,14 @@ test "rest parameters" {
 
 test "a rest parameter's array survives a collection" {
     try expectOutput("fn f(*r)\ni : 0\nwhile i < 10000\njunk : \"ab\" + \"cd\"\ni = i + 1\nend\nr\nend\nf(\"x\" + \"y\", 2)", "[\"xy\", 2]");
+}
+
+test "a function reads and writes the variables of the functions around it" {
+    try expectOutput("fn outer()\nx : 1\nfn inner() x\nx = 2\ninner()\nend\nouter()", "2");
+    try expectOutput("fn outer()\nx : 1\nfn set(v) x = v\nset(5)\nx\nend\nouter()", "5");
+    try expectOutput("fn outer()\nn : 5\nfn f(a: n) a\nf()\nend\nouter()", "5");
+    try expectOutput("fn outer()\nx : 1\nfn mid()\nfn inner() x\ninner()\nend\nmid()\nend\nouter()", "1");
+    try expectOutput("fn outer()\nx : 1\nfn named() x\nnamed\nend\nouter()", "<fn named>");
+    try expectOutput("do\nx : 7\nf : fn() x\nf()\nend", "7");
+    try expectFailure("fn f()\nk # 1\nfn() k = 2\nend", .compile, "at 'k': 'k' is constant and cannot be reassigned");
 }
