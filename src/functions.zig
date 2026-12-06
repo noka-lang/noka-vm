@@ -6,6 +6,7 @@
 const heap_mod = @import("heap.zig");
 const Heap = heap_mod.Heap;
 const Ref = heap_mod.Ref;
+const Value = @import("value.zig").Value;
 
 pub const Function = extern struct {
     header: heap_mod.Header,
@@ -17,6 +18,8 @@ pub const Function = extern struct {
     arity: u8 = 0,
     /// Whether the last parameter is a rest parameter.
     rest: bool = false,
+    /// How many variables it captures from the functions around it.
+    upvalues: u8 = 0,
     /// The function's name as a string, or `heap_mod.none` if it's anonymous.
     name: Ref,
 };
@@ -29,6 +32,35 @@ pub fn alloc(heap: *Heap, name: Ref) ?Ref {
     return ref;
 }
 
+/// Returns the function at `ref`, or the function the closure at `ref` runs.
 pub fn get(heap: *const Heap, ref: Ref) *Function {
+    if (heap.header(ref).kind == .closure) return heap.object(Function, heap.object(heap_mod.Closure, ref).function);
     return heap.object(Function, ref);
+}
+
+/// Returns how many bytes a closure with `n` upvalues needs.
+pub fn closureBytes(n: u32) u32 {
+    return heap_mod.aligned(@sizeOf(heap_mod.Closure) + n * @sizeOf(Ref));
+}
+
+pub const upvalue_bytes = heap_mod.aligned(heap_mod.upvalue_value_at + @sizeOf(Value));
+
+/// Allocates a closure of `function` with room for its upvalues, or returns null if it doesn't fit.
+pub fn allocClosure(heap: *Heap, function: Ref) ?Ref {
+    const n = get(heap, function).upvalues;
+    const ref = heap.alloc(.closure, closureBytes(n)) orelse return null;
+    const closure = heap.object(heap_mod.Closure, ref);
+    closure.function = function;
+    closure.len = n;
+    return ref;
+}
+
+/// Allocates an open upvalue for stack `slot`, or returns null if it doesn't fit.
+pub fn allocUpvalue(heap: *Heap, slot: u32, next: Ref) ?Ref {
+    const ref = heap.alloc(.upvalue, upvalue_bytes) orelse return null;
+    const upvalue = heap.object(heap_mod.Upvalue, ref);
+    upvalue.slot = slot;
+    upvalue.next = next;
+    heap.upvalueValue(ref).* = .nil;
+    return ref;
 }

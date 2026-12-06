@@ -20,7 +20,7 @@ pub fn aligned(n: u32) u32 {
     return std.mem.alignForward(u32, n, alignment);
 }
 
-pub const Kind = enum(u8) { string, array, object, slots, function };
+pub const Kind = enum(u8) { string, array, object, slots, function, closure, upvalue };
 
 pub const Header = extern struct {
     size: u32,
@@ -41,9 +41,31 @@ pub const Slots = extern struct {
     len: u32,
 };
 
+/// A function that captures variables. Its upvalues' refs follow it.
+pub const Closure = extern struct {
+    header: Header,
+    /// The permanent function it runs.
+    function: Ref,
+    len: u32,
+};
+
+/// A variable captured by a closure. Its value follows it, and is only used once it's closed.
+pub const Upvalue = extern struct {
+    header: Header,
+    /// The variable's stack slot while it's open, `closed`.
+    slot: u32,
+    /// The next open upvalue down the stack, or `none`.
+    next: Ref,
+};
+
+/// `Upvalue.slot` once the variable has left the stack.
+pub const closed = std.math.maxInt(u32);
+
 /// A ref to no object.
 pub const none: Ref = std.math.maxInt(Ref);
 
+/// Where an upvalue's value starts.
+pub const upvalue_value_at = std.mem.alignForward(u32, @sizeOf(Upvalue), @alignOf(Value));
 /// How many objects the collector can queue for scanning before it falls back to rescanning HEAP.
 const mark_max = 1024;
 
@@ -54,6 +76,8 @@ pub const Heap = struct {
     permanent: u32,
     /// Interned strings in the permanent region.
     interned: strings.Index,
+    /// The open upvalues, highest slot first, or `none`.
+    open: Ref,
     /// `top` location after the last collection.
     live: u32,
     /// Marked objects whose children haven't been marked yet.
@@ -70,6 +94,7 @@ pub const Heap = struct {
         self.top = 0;
         self.live = 0;
         self.permanent = size;
+        self.open = none;
         self.interned.reset();
     }
 
@@ -114,6 +139,7 @@ pub const Heap = struct {
                 if (value.ref()) |ref| self.mark(ref);
             }
         }
+        self.mark(&self.open);
         self.drainMarks();
 
         // An object marked while `marks` was full won't have its children marked.
@@ -142,6 +168,8 @@ pub const Heap = struct {
                 if (value.ref()) |ref| self.update(ref);
             }
         }
+        self.update(&self.open);
+
         at = 0;
         while (at < self.top) : (at += self.header(at).size) {
             if (self.header(at).marked) self.visitChildren(at, update);
@@ -204,6 +232,11 @@ pub const Heap = struct {
             .slots => for (self.slotValues(at)) |*value| {
                 if (value.ref()) |ref| visit(self, ref);
             },
+            .closure => for (self.closureUpvalues(at)) |*upvalue| visit(self, upvalue),
+            .upvalue => {
+                visit(self, &self.object(Upvalue, at).next);
+                if (self.upvalueValue(at).ref()) |ref| visit(self, ref);
+            },
         }
     }
 
@@ -212,6 +245,18 @@ pub const Heap = struct {
         const len = self.object(Slots, ref).len;
         const first: [*]Value = @ptrCast(@alignCast(&self.bytes[ref + @sizeOf(Slots)]));
         return first[0..len];
+    }
+
+    /// Returns the upvalue refs of the `Closure` at `ref`.
+    pub fn closureUpvalues(self: *const Heap, ref: Ref) []Ref {
+        const len = self.object(Closure, ref).len;
+        const first: [*]Ref = @ptrCast(@alignCast(&self.bytes[ref + @sizeOf(Closure)]));
+        return first[0..len];
+    }
+
+    /// Returns the value of the `Upvalue` at `ref`.
+    pub fn upvalueValue(self: *const Heap, ref: Ref) *Value {
+        return @ptrCast(@alignCast(&self.bytes[ref + upvalue_value_at]));
     }
 
     pub fn header(self: *const Heap, ref: Ref) *Header {
@@ -392,4 +437,34 @@ test "releasing the last permanent object gives its space back" {
     heap.releasePermanent(heap.allocPermanent(.string, 100).?);
 
     try std.testing.expectEqual(a - 16, heap.allocPermanent(.string, 12).?);
+}
+
+/// Allocates an upvalue for stack `slot` holding `value`.
+fn testUpvalue(heap: *Heap, slot: u32, value: Value) Ref {
+    const ref = heap.alloc(.upvalue, upvalue_value_at + @sizeOf(Value)).?;
+    heap.object(Upvalue, ref).slot = slot;
+    heap.object(Upvalue, ref).next = none;
+    heap.upvalueValue(ref).* = value;
+    return ref;
+}
+
+test "a collection keeps the open upvalues and what closures capture" {
+    var bytes: [size]u8 align(alignment) = undefined;
+    var heap = testHeap(&bytes);
+    _ = heap.alloc(.string, 16).?;
+    heap.open = testUpvalue(&heap, 3, .nil);
+
+    const captured = testUpvalue(&heap, closed, .{ .array = testArray(&heap, &.{.{ .number = 7 }}) });
+    const closure = heap.alloc(.closure, @sizeOf(Closure) + @sizeOf(Ref)).?;
+    heap.object(Closure, closure).function = none;
+    heap.object(Closure, closure).len = 1;
+    heap.closureUpvalues(closure)[0] = captured;
+    var roots = [_]Value{.{ .function = closure }};
+
+    heap.collect(&.{&roots});
+
+    try std.testing.expectEqual(0, heap.open);
+    const kept = heap.closureUpvalues(roots[0].function)[0];
+    const items = heap.slotValues(heap.object(Collection, heap.upvalueValue(kept).array).slots);
+    try std.testing.expectEqual(7, items[0].number);
 }
