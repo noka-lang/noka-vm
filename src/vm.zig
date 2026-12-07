@@ -919,7 +919,7 @@ const VM = struct {
         return created;
     }
 
-    /// Moves the variables of every open upvalues at or above stack `slot` into the upvalues,
+    /// Moves the variables of every open upvalue at or above stack `slot` into the upvalues,
     /// since they're about to leave the stack.
     fn closeUpvalues(self: *VM, slot: usize) void {
         const heap = &self.machine.heap;

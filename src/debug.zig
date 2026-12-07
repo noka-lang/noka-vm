@@ -4,6 +4,7 @@ const chunk_mod = @import("chunk.zig");
 const Chunk = chunk_mod.Chunk;
 const OpCode = chunk_mod.OpCode;
 const Heap = @import("heap.zig").Heap;
+const functions = @import("functions.zig");
 
 /// Print a whole chunk's bytecode.
 pub fn disassembleChunk(m: io.Handle, heap: *const Heap, chunk: *const Chunk, name: []const u8) void {
@@ -35,11 +36,13 @@ pub fn disassembleInstruction(m: io.Handle, heap: *const Heap, chunk: *const Chu
         .check_array => byteInstruction(m, "OP_CHECK_ARRAY", chunk, offset),
         .check_key => constantInstruction(m, heap, "OP_CHECK_KEY", chunk, offset),
         .check_object => simpleInstruction(m, "OP_CHECK_OBJECT", offset),
+        .closure => closureInstruction(m, heap, chunk, offset),
         .collapse => byteInstruction(m, "OP_COLLAPSE", chunk, offset),
         .constant => constantInstruction(m, heap, "OP_CONSTANT", chunk, offset),
         .define_const => shortInstruction(m, "OP_DEFINE_CONST", chunk, offset),
         .define_global => shortInstruction(m, "OP_DEFINE_GLOBAL", chunk, offset),
         .divide => simpleInstruction(m, "OP_DIVIDE", offset),
+        .drop => byteInstruction(m, "OP_DROP", chunk, offset),
         .equal => simpleInstruction(m, "OP_EQUAL", offset),
         .exponent => simpleInstruction(m, "OP_EXPONENT", offset),
         .false => simpleInstruction(m, "OP_FALSE", offset),
@@ -48,6 +51,7 @@ pub fn disassembleInstruction(m: io.Handle, heap: *const Heap, chunk: *const Chu
         .get_global => shortInstruction(m, "OP_GET_GLOBAL", chunk, offset),
         .get_index => simpleInstruction(m, "OP_GET_INDEX", offset),
         .get_local => byteInstruction(m, "OP_GET_LOCAL", chunk, offset),
+        .get_upvalue => byteInstruction(m, "OP_GET_UPVALUE", chunk, offset),
         .greater => simpleInstruction(m, "OP_GREATER", offset),
         .in => simpleInstruction(m, "OP_IN", offset),
         .jump => jumpInstruction(m, "OP_JUMP", 1, chunk, offset),
@@ -72,6 +76,7 @@ pub fn disassembleInstruction(m: io.Handle, heap: *const Heap, chunk: *const Chu
         .set_global => shortInstruction(m, "OP_SET_GLOBAL", chunk, offset),
         .set_index => simpleInstruction(m, "OP_SET_INDEX", offset),
         .set_local => byteInstruction(m, "OP_SET_LOCAL", chunk, offset),
+        .set_upvalue => byteInstruction(m, "OP_SET_UPVALUE", chunk, offset),
         .shift_left => simpleInstruction(m, "OP_SHIFT_LEFT", offset),
         .shift_right => simpleInstruction(m, "OP_SHIFT_RIGHT", offset),
         .subtract => simpleInstruction(m, "OP_SUBTRACT", offset),
@@ -110,6 +115,18 @@ fn constantInstruction(m: io.Handle, heap: *const Heap, name: []const u8, chunk:
     chunk.constants[index].print(m, heap);
     io.print(m, "'\n");
     return offset + 3;
+}
+
+fn closureInstruction(m: io.Handle, heap: *const Heap, chunk: *const Chunk, offset: usize) usize {
+    const end = constantInstruction(m, heap, "OP_CLOSURE", chunk, offset);
+    const function = chunk.constants[readShort(chunk, offset)].function;
+    var at = end;
+    for (0..functions.get(heap, function).upvalues) |_| {
+        const kind = if (chunk.code[at] == 1) "local" else "upvalue";
+        io.printf(m, "{d:0>4}      | {s} {d}\n", .{ at, kind, chunk.code[at + 1] });
+        at += 2;
+    }
+    return at;
 }
 
 /// Reads the two-byte operand of the instruction at `offset`.
