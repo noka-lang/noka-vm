@@ -710,8 +710,8 @@ pub const Compiler = struct {
         if (self.had_error) return;
         const entry = self.stack_height;
 
-        var n = self.stack_height - loop.base;
-        while (n > 0) : (n -= 1) self.emitOp(.pop);
+        const n = self.stack_height - loop.base;
+        if (n > 0) self.emitOpByte(.drop, @intCast(n));
         self.emitLoop(loop.start);
 
         self.stack_height = entry + 1;
@@ -1566,7 +1566,7 @@ pub const Compiler = struct {
         self.emitOp(op);
         self.emitByte(byte);
         switch (op) {
-            .call, .collapse, .array, .array_append, .object_rest => self.stack_height -= byte,
+            .array, .array_append, .call, .collapse, .drop, .object_rest => self.stack_height -= byte,
             .object, .object_spread => self.stack_height -= 2 * @as(i16, byte),
             else => return,
         }
@@ -1699,7 +1699,7 @@ fn stackEffect(op: OpCode) i8 {
         .array_rest, .bnot, .get_field, .negate, .not => 0, // pop one, push one
         .set_index => -2, // pop three, push one
         .check_array, .check_key, .check_object, .jump, .jump_if_false, .jump_if_nil, .jump_if_not_nil, .jump_if_true, .loop, .set_global, .set_local, .set_upvalue => 0, // peek
-        .array_append, .call, .collapse, .object_rest, .object_spread => 0, // operand-dependent
+        .array_append, .call, .collapse, .drop, .object_rest, .object_spread => 0, // operand-dependent
         _ => 0,
     };
 }

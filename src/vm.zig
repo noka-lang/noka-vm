@@ -767,7 +767,13 @@ const VM = struct {
                 },
                 .collapse => {
                     const n = self.readByte();
+                    self.closeUpvalues(self.sp - 1 - n);
                     self.stack[self.sp - 1 - n] = self.stack[self.sp - 1];
+                    self.sp -= n;
+                },
+                .drop => {
+                    const n = self.readByte();
+                    self.closeUpvalues(self.sp - n);
                     self.sp -= n;
                 },
                 .call => {
@@ -781,6 +787,7 @@ const VM = struct {
                 .@"return" => {
                     if (self.frame_count > 0) {
                         const result = self.pop();
+                        self.closeUpvalues(self.base);
                         self.sp = self.base;
                         self.push(result);
 
@@ -910,6 +917,21 @@ const VM = struct {
         const created = functions.allocUpvalue(heap, @intCast(slot), link.*).?;
         link.* = created;
         return created;
+    }
+
+    /// Moves the variables of every open upvalues at or above stack `slot` into the upvalues,
+    /// since they're about to leave the stack.
+    fn closeUpvalues(self: *VM, slot: usize) void {
+        const heap = &self.machine.heap;
+        while (heap.open != heap_mod.none) {
+            const upvalue = heap.object(heap_mod.Upvalue, heap.open);
+            if (upvalue.slot < slot) return;
+
+            heap.upvalueValue(heap.open).* = self.stack[upvalue.slot];
+            upvalue.slot = heap_mod.closed;
+            heap.open = upvalue.next;
+            upvalue.next = heap_mod.none;
+        }
     }
 
     /// Allocates a string of `len` bytes, collecting garbage first if the heap is full.
@@ -2665,4 +2687,27 @@ test "a function reads and writes the variables of the functions around it" {
     try expectOutput("fn outer()\nx : 1\nfn named() x\nnamed\nend\nouter()", "<fn named>");
     try expectOutput("do\nx : 7\nf : fn() x\nf()\nend", "7");
     try expectFailure("fn f()\nk # 1\nfn() k = 2\nend", .compile, "at 'k': 'k' is constant and cannot be reassigned");
+}
+
+test "a closure keeps its variables after the function returns" {
+    try expectOutput("fn makeCounter()\ncount : 0\nfn inc()\ncount = count + 1\ncount\nend\ninc\nend\nc : makeCounter()\nc()\nc()\n[c(), c()]", "[3, 4]");
+    try expectOutput("fn adder(n) fn(x) x + n\nadd2 : adder(2)\nadd2(40)", "42");
+    try expectOutput("fn pair()\nn : 0\n[fn() n, fn(v) n = v]\nend\n[get, set] : pair()\nset(5)\nget()", "5");
+    try expectOutput("h : do\nx : 7\ng : fn() x\nx = 8\ng\nend\nh()", "8");
+    try expectOutput("fn outer()\nn : 5\nfn f(a: n) a \nf\nend\nouter()()", "5");
+}
+
+test "a closure reaches through the functions around it" {
+    try expectOutput("fn outer()\nx : 1\nfn mid()\nfn inner() x\ninner\nend\nmid()\nend\nouter()()", "1");
+    try expectOutput("fn outer()\nx : 1\nfn mid()\ny : 10\nfn inner()\nx = x + y\nx\nend\ninner\nend\nm : mid()\nm()\nm()\nx\nend\nouter()", "21");
+}
+
+test "each loop iteration captures a fresh variable" {
+    try expectOutput("fs : [nil, nil, nil]\ni : 0\nwhile i < 3\ni = i + 1\nj : i\nfs[i] = fn() j\nend\n[fs[1](), fs[2](), fs[3]()]", "[1, 2, 3]");
+    try expectOutput("fs : [nil, nil, nil]\ni : 0\nwhile i < 3\ni = i + 1\nj : i * 10\nfs[i] = fn() j\nnext\nend\n[fs[1](), fs[2](), fs[3]()]", "[10, 20, 30]");
+    try expectOutput("g : while true\nx : 4\nstop fn() x\nend\ng()", "4");
+}
+
+test "captured values survive a collection" {
+    try expectOutput("fn make()\nx : \"a\" + \"b\"\nfn() x\nend\nf : make()\ni : 0\nwhile i < 10000\njunk : \"ab\" + \"cd\"\ni = i + 1\nend\nf()", "ab");
 }

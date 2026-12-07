@@ -63,6 +63,7 @@ pub const OpCode = enum(u8) {
     get_local,
     set_local,
     collapse,
+    drop,
     loop,
     print,
     // functions
