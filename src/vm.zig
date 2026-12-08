@@ -2,6 +2,7 @@ const std = @import("std");
 const io = @import("io.zig");
 const Chunk = @import("chunk.zig").Chunk;
 const OpCode = @import("chunk.zig").OpCode;
+const CaptureKind = @import("chunk.zig").CaptureKind;
 const Compiler = @import("compiler.zig").Compiler;
 const debug = @import("debug.zig");
 const Value = @import("value.zig").Value;
@@ -29,6 +30,7 @@ pub const Report = report_mod.Report;
 
 const LifecycleFn = enum { init, tick, draw };
 
+/// What a machine is doing after a call from the host.
 pub const Status = enum(i32) {
     /// The program is calling `noka_tick` and `noka_draw`.
     running = 0,
@@ -196,10 +198,12 @@ const Machine = struct {
 
 // ---- exports -----------------------------------------------------------------------------------
 
+/// Creates a machine with an empty program, or returns null if there's no memory for it.
 export fn noka_machine_new() ?*Machine {
     return Machine.create();
 }
 
+/// Frees machine `m`. It can't be used after this.
 export fn noka_machine_free(m: *Machine) void {
     m.destroy();
 }
@@ -209,6 +213,7 @@ export fn noka_reset(m: *Machine) void {
     m.reset();
 }
 
+/// Returns the start of the machine's 512 KiB memory block, laid out as in memory.zig.
 export fn noka_memory(m: *Machine) [*]u8 {
     return &m.block;
 }
@@ -218,22 +223,27 @@ export fn noka_report(m: *Machine) [*]const u8 {
     return &m.report.bytes;
 }
 
+/// Returns how many bytes of the crash report `noka_report` points at.
 export fn noka_report_len(m: *Machine) usize {
     return m.report.len;
 }
 
+/// Compiles and runs the `len` bytes of source the host wrote to DISC. Names from earlier evals stay.
 export fn noka_eval(m: *Machine, len: usize) Status {
     return m.eval(len);
 }
 
+/// Loads the `len`-byte disc the host wrote to DISC and runs its source.
 export fn noka_load(m: *Machine, len: usize) Status {
     return m.load(len);
 }
 
+/// Calls the program's `tick`, if it declared one.
 export fn noka_tick(m: *Machine) Status {
     return m.frame(.tick);
 }
 
+/// Calls the program's `draw`, if it declared one.
 export fn noka_draw(m: *Machine) Status {
     return m.frame(.draw);
 }
@@ -810,7 +820,7 @@ const VM = struct {
                 },
                 .closure => {
                     const function = self.readConstant().function;
-                    const n = functions.get(&self.machine.heap, function).upvalues;
+                    const n = functions.get(&self.machine.heap, function).upvalue_count;
                     // Reserving everything first means nothing moves while the closure is built.
                     if (!self.reserve(functions.closureBytes(n) + n * functions.upvalue_bytes)) {
                         return self.runtimeError(.oom, "out of memory", .{});
@@ -819,9 +829,12 @@ const VM = struct {
 
                     const closure = functions.allocClosure(heap, function).?;
                     for (heap.closureUpvalues(closure)) |*upvalue| {
-                        const local = self.readByte() == 1;
+                        const kind: CaptureKind = @enumFromInt(self.readByte());
                         const index = self.readByte();
-                        upvalue.* = if (local) self.captureUpvalue(self.base + index) else self.currentUpvalues()[index];
+                        upvalue.* = switch (kind) {
+                            .local => self.captureUpvalue(self.base + index),
+                            .upvalue => self.currentUpvalues()[index],
+                        };
                     }
                     self.push(.{ .function = closure });
                 },
@@ -846,7 +859,7 @@ const VM = struct {
         if (self.frame_count == frames_max) {
             return self.runtimeError(.stack_overflow, "more than {d} nested calls", .{frames_max});
         }
-        if (base + function.slots > memory.stack_slots) {
+        if (base + function.slot_count > memory.stack_slots) {
             return self.runtimeError(.stack_overflow, "more than {d} stack slots", .{memory.stack_slots});
         }
 
@@ -901,7 +914,7 @@ const VM = struct {
     }
 
     /// Returns the open upvalue for stack `slot`, making one if there isn't one yet.
-    /// The caller reserves the space for it.
+    /// The caller must have `functions.upvalue_bytes` free.
     fn captureUpvalue(self: *VM, slot: usize) Ref {
         const heap = &self.machine.heap;
 
@@ -1033,6 +1046,28 @@ fn declareGlobals(buf: []u8, count: usize, tail: []const u8) ![]const u8 {
     try w.writeAll(tail);
 
     return w.buffered();
+}
+
+/// Writes a noka program where `fn() a0 + ...` captures `count` variables, half declared in each
+/// of the two functions around it, with `middle` functions in between. It returns the sum.
+fn declareCaptures(buf: []u8, count: usize, middle: usize) ![]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    try w.writeAll("fn f0()\n");
+    for (0..count / 2) |i| try w.print("a{d} : 1\n", .{i});
+    try w.writeAll("fn f1()\n");
+    for (count / 2..count) |i| try w.print("a{d} : 1\n", .{i});
+    for (0..middle) |_| try w.writeAll("fn()\n");
+    try w.writeAll("fn() a0");
+    for (1..count) |i| try w.print(" + a{d}", .{i});
+    for (0..middle) |_| try w.writeAll("\nend()");
+    try w.writeAll("\nend\nf1()\nend\nf0()()");
+
+    return w.buffered();
+}
+
+test "debug flags are off" {
+    try testing.expect(!debug_print_bytecode);
+    try testing.expect(!debug_trace_execution);
 }
 
 test "ignore spaces" {
@@ -2710,4 +2745,89 @@ test "each loop iteration captures a fresh variable" {
 
 test "captured values survive a collection" {
     try expectOutput("fn make()\nx : \"a\" + \"b\"\nfn() x\nend\nf : make()\ni : 0\nwhile i < 10000\njunk : \"ab\" + \"cd\"\ni = i + 1\nend\nf()", "ab");
+}
+
+test "a constant closure still changes the variables it captured" {
+    try expectOutput("fn make()\nn : 0\nfn()\nn = n + 1\nn\nend\nend\nc # make()\nc()\nc()", "2");
+}
+
+test "a function captures at most 255 variables" {
+    var buf: [4096]u8 = undefined;
+    try expectOutput(try declareCaptures(&buf, 255, 0), "255");
+    try expectFailure(try declareCaptures(&buf, 256, 0), .compile, "at 'a255': too many captured variables in one function");
+}
+
+test "a function between a variable and its capture counts the capture too" {
+    var buf: [4096]u8 = undefined;
+    try expectOutput(try declareCaptures(&buf, 255, 1), "255");
+    try expectFailure(try declareCaptures(&buf, 256, 1), .compile, "at 'a255': too many captured variables in one function");
+}
+
+test "the disassembler shows each variable a closure captures" {
+    const m = noka_machine_new() orelse return error.OutOfMemory;
+    defer noka_machine_free(m);
+    io.beginCapture();
+    defer io.endCapture();
+    try testing.expectEqual(Status.finished, evalIn(m, "fn adder(n) fn(x) x + n"));
+
+    // Starting again drops the program's own output.
+    io.beginCapture();
+    debug.disassembleChunk(m, &m.heap, &m.chunk, "adder");
+    try testing.expectEqualStrings(
+        \\== begin adder ==
+        \\0000 OP_JUMP 0 -> 18
+        \\0003 OP_JUMP 3 -> 12
+        \\0006 OP_GET_LOCAL 1
+        \\0008 OP_GET_UPVALUE 0
+        \\0010 OP_ADD
+        \\0011 OP_RETURN
+        \\0012 OP_CLOSURE 0 '<fn>'
+        \\0015      | local 1
+        \\0017 OP_RETURN
+        \\0018 OP_CONSTANT 1 '<fn adder>'
+        \\0021 OP_DEFINE_GLOBAL 0
+        \\0024 OP_NIL
+        \\0025 OP_RETURN
+        \\== end adder ==
+        \\
+        \\
+    , io.captured());
+}
+
+test "every pub or export declaration has a doc comment" {
+    var src = try std.Io.Dir.cwd().openDir(testing.io, "src", .{ .iterate = true });
+    defer src.close(testing.io);
+
+    var missing: usize = 0;
+    var files = src.iterate();
+    while (try files.next(testing.io)) |file| {
+        if (file.kind != .file or !std.mem.endsWith(u8, file.name, ".zig")) continue;
+        const text = try src.readFileAlloc(testing.io, file.name, testing.allocator, .unlimited);
+        defer testing.allocator.free(text);
+
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        var previous: []const u8 = "";
+        var number: usize = 1;
+        while (lines.next()) |raw| : (number += 1) {
+            const line = std.mem.trimStart(u8, raw, " ");
+            if (needsDoc(line) and !std.mem.startsWith(u8, previous, "///")) {
+                std.debug.print("src/{s}:{d}: missing doc comment\n", .{ file.name, number });
+                missing += 1;
+            }
+            previous = line;
+        }
+    }
+    try testing.expectEqual(0, missing);
+}
+
+fn needsDoc(line: []const u8) bool {
+    const rest = for ([_][]const u8{ "pub fn ", "pub const ", "pub var ", "export fn " }) |prefix| {
+        if (std.mem.startsWith(u8, line, prefix)) break line[prefix.len..];
+    } else return false;
+    if (std.mem.indexOf(u8, rest, "@import") != null) return false;
+
+    // A re-export, `pub const X = mod.X;`, ends with the name it declares.
+    const name = rest[0 .. std.mem.indexOfAny(u8, rest, " :(") orelse rest.len];
+    const reexport = std.mem.endsWith(u8, rest, ";") and rest.len > name.len + 1 and std.mem.endsWith(u8, rest[0 .. rest.len - 1], name) and rest[rest.len - 2 - name.len] == '.';
+    return !reexport;
 }

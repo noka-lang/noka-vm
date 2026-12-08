@@ -5,9 +5,11 @@ const std = @import("std");
 const Ref = @import("heap.zig").Ref;
 const memory = @import("memory.zig");
 
+/// How many top-level names a program can have.
 pub const slots_max = memory.globals_slots;
 const table_max = slots_max * 2;
 
+/// Whether a name can be reassigned, from `:` or `#`.
 pub const Mutability = enum { mutable, constant };
 
 /// What the VM knows about a top-level name.
@@ -18,11 +20,13 @@ pub const Global = struct {
     declared: bool = false,
 };
 
+/// The top-level names: a pool of globals, and a hash table of pool positions.
 pub const Names = struct {
     pool: [slots_max]Global = undefined,
     pool_count: usize = 0,
     table: [table_max]?u16 = @splat(null),
 
+    /// Forgets every name.
     pub fn reset(self: *Names) void {
         self.pool_count = 0;
         self.table = @splat(null);

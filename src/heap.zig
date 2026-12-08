@@ -6,8 +6,10 @@
 const std = @import("std");
 const memory = @import("memory.zig");
 const strings = @import("strings.zig");
+const functions = @import("functions.zig");
 const Value = @import("value.zig").Value;
 
+/// How many bytes `HEAP` has.
 pub const size: u32 = memory.heap.size;
 
 /// An object's offset from the start of HEAP.
@@ -20,8 +22,10 @@ pub fn aligned(n: u32) u32 {
     return std.mem.alignForward(u32, n, alignment);
 }
 
+/// What an object is.
 pub const Kind = enum(u8) { string, array, object, slots, function, closure, upvalue };
 
+/// The start of every object. `forward` is the object's new ref while a collection moves it.
 pub const Header = extern struct {
     size: u32,
     forward: Ref = 0,
@@ -52,7 +56,7 @@ pub const Closure = extern struct {
 /// A variable captured by a closure. Its value follows it, and is only used once it's closed.
 pub const Upvalue = extern struct {
     header: Header,
-    /// The variable's stack slot while it's open, `closed`.
+    /// The variable's stack slot while it's open, or `closed`.
     slot: u32,
     /// The next open upvalue down the stack, or `none`.
     next: Ref,
@@ -61,14 +65,16 @@ pub const Upvalue = extern struct {
 /// `Upvalue.slot` once the variable has left the stack.
 pub const closed = std.math.maxInt(u32);
 
+/// Where an upvalue's value starts.
+pub const upvalue_value_at = std.mem.alignForward(u32, @sizeOf(Upvalue), @alignOf(Value));
+
 /// A ref to no object.
 pub const none: Ref = std.math.maxInt(Ref);
 
-/// Where an upvalue's value starts.
-pub const upvalue_value_at = std.mem.alignForward(u32, @sizeOf(Upvalue), @alignOf(Value));
 /// How many objects the collector can queue for scanning before it falls back to rescanning HEAP.
 const mark_max = 1024;
 
+/// A machine's `HEAP` region and the collector's state.
 pub const Heap = struct {
     bytes: *[size]u8,
     top: u32,
@@ -85,11 +91,13 @@ pub const Heap = struct {
     mark_count: usize,
     mark_overflow: bool,
 
+    /// Points the heap at `bytes` and empties it.
     pub fn init(self: *Heap, bytes: *[size]u8) void {
         self.bytes = bytes;
         self.reset();
     }
 
+    /// Frees every object, GC and permanent, including the interned strings.
     pub fn reset(self: *Heap) void {
         self.top = 0;
         self.live = 0;
@@ -124,6 +132,7 @@ pub const Heap = struct {
         return self.permanent;
     }
 
+    /// Frees the permanent object at `ref`, which must be the last one allocated.
     pub fn releasePermanent(self: *Heap, ref: Ref) void {
         std.debug.assert(ref == self.permanent);
         self.permanent += self.header(ref).size;
@@ -259,19 +268,39 @@ pub const Heap = struct {
         return @ptrCast(@alignCast(&self.bytes[ref + upvalue_value_at]));
     }
 
+    /// Returns the header of the object at `ref`.
     pub fn header(self: *const Heap, ref: Ref) *Header {
         return self.object(Header, ref);
     }
 
+    /// Returns the object at `ref` as a `T`.
     pub fn object(self: *const Heap, comptime T: type, ref: Ref) *T {
         return @ptrCast(@alignCast(&self.bytes[ref]));
     }
 };
 
+/// Allocates an array holding `items`.
+fn testArray(heap: *Heap, items: []const Value) Ref {
+    const slots = heap.alloc(.slots, @sizeOf(Slots) + @as(u32, @intCast(items.len)) * @sizeOf(Value)).?;
+    heap.object(Slots, slots).len = @intCast(items.len);
+    @memcpy(heap.slotValues(slots), items);
+
+    const array = heap.alloc(.array, @sizeOf(Collection)).?;
+    heap.object(Collection, array).slots = slots;
+    return array;
+}
+
 fn testHeap(bytes: *align(alignment) [size]u8) Heap {
     var heap: Heap = undefined;
     heap.init(bytes);
     return heap;
+}
+
+/// Allocates an upvalue for stack `slot` holding `value`.
+fn testUpvalue(heap: *Heap, slot: u32, value: Value) Ref {
+    const ref = functions.allocUpvalue(heap, slot, none).?;
+    heap.upvalueValue(ref).* = value;
+    return ref;
 }
 
 test "GC objects grow up from the bottom" {
@@ -347,17 +376,6 @@ test "filled counts only the objects made since the last collection" {
 
     _ = heap.alloc(.string, 8).?;
     try std.testing.expect(heap.filled(1, 2));
-}
-
-/// Allocates an array holding `items`.
-fn testArray(heap: *Heap, items: []const Value) Ref {
-    const slots = heap.alloc(.slots, @sizeOf(Slots) + @as(u32, @intCast(items.len)) * @sizeOf(Value)).?;
-    heap.object(Slots, slots).len = @intCast(items.len);
-    @memcpy(heap.slotValues(slots), items);
-
-    const array = heap.alloc(.array, @sizeOf(Collection)).?;
-    heap.object(Collection, array).slots = slots;
-    return array;
 }
 
 test "a collection keeps the objects an array holds" {
@@ -439,15 +457,6 @@ test "releasing the last permanent object gives its space back" {
     try std.testing.expectEqual(a - 16, heap.allocPermanent(.string, 12).?);
 }
 
-/// Allocates an upvalue for stack `slot` holding `value`.
-fn testUpvalue(heap: *Heap, slot: u32, value: Value) Ref {
-    const ref = heap.alloc(.upvalue, upvalue_value_at + @sizeOf(Value)).?;
-    heap.object(Upvalue, ref).slot = slot;
-    heap.object(Upvalue, ref).next = none;
-    heap.upvalueValue(ref).* = value;
-    return ref;
-}
-
 test "a collection keeps the open upvalues and what closures capture" {
     var bytes: [size]u8 align(alignment) = undefined;
     var heap = testHeap(&bytes);
@@ -455,7 +464,7 @@ test "a collection keeps the open upvalues and what closures capture" {
     heap.open = testUpvalue(&heap, 3, .nil);
 
     const captured = testUpvalue(&heap, closed, .{ .array = testArray(&heap, &.{.{ .number = 7 }}) });
-    const closure = heap.alloc(.closure, @sizeOf(Closure) + @sizeOf(Ref)).?;
+    const closure = heap.alloc(.closure, functions.closureBytes(1)).?;
     heap.object(Closure, closure).function = none;
     heap.object(Closure, closure).len = 1;
     heap.closureUpvalues(closure)[0] = captured;

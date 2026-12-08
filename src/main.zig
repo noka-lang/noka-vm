@@ -9,6 +9,7 @@
 const std = @import("std");
 const noka = @import("noka_vm");
 
+/// Runs the source or disc named on the command line and returns the exit code.
 pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);

@@ -1,6 +1,7 @@
 const std = @import("std");
 
 // TODO: need to emit newline tokens where they matter and track line numbers for diagnostics.
+/// The kind of a token.
 pub const TokenType = enum {
     // zig fmt: off
     // single-character tokens
@@ -22,6 +23,7 @@ pub const TokenType = enum {
     // zig fmt: on
 };
 
+/// A piece of source the scanner found. An `error` token's `message` says what's wrong.
 pub const Token = struct {
     type: TokenType,
     lexeme: []const u8,
@@ -29,6 +31,7 @@ pub const Token = struct {
     message: ?[]const u8 = null,
 };
 
+/// The token type of each keyword, by its text.
 pub const keywords = std.StaticStringMap(TokenType).initComptime(.{
     .{ "and", .@"and" },
     .{ "band", .band },
@@ -57,6 +60,7 @@ pub const keywords = std.StaticStringMap(TokenType).initComptime(.{
     .{ "_", .underscore },
 });
 
+/// Splits source into tokens, one per call to `next`.
 pub const Scanner = struct {
     src: []const u8,
     start: usize = 0,
@@ -64,10 +68,12 @@ pub const Scanner = struct {
     line: u32 = 1,
     emitted_token: bool = false,
 
+    /// Returns a scanner at the start of `src`.
     pub fn init(src: []const u8) Scanner {
         return .{ .src = src };
     }
 
+    /// Scans and returns the next token.
     pub fn next(self: *Scanner) Token {
         self.skipWhitespace();
         self.start = self.current;

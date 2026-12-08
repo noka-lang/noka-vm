@@ -6,6 +6,7 @@ const TokenType = scanner_mod.TokenType;
 const chunk_mod = @import("chunk.zig");
 const Chunk = chunk_mod.Chunk;
 const OpCode = chunk_mod.OpCode;
+const CaptureKind = chunk_mod.CaptureKind;
 const Value = @import("value.zig").Value;
 const Heap = @import("heap.zig").Heap;
 const functions = @import("functions.zig");
@@ -46,6 +47,7 @@ const object_keys_max = 127;
 /// How many elements of an array literal go on the stack before they're moved into the array.
 const array_batch_max = 64;
 
+/// Compiles NokaScript source into bytecode in one pass.
 pub const Compiler = struct {
     scanner: Scanner,
     chunk: *Chunk,
@@ -93,24 +95,30 @@ pub const Compiler = struct {
     /// upvalue of that function.
     const Capture = struct {
         index: u8,
-        local: bool,
+        kind: CaptureKind,
         mut: Mutability,
     };
 
     const Captures = struct {
         items: [std.math.maxInt(u8)]Capture = undefined,
-        count: u8 = 0,
+        len: u8 = 0,
 
         /// Returns the upvalue index of `capture`, adding it if it's new.
         fn add(self: *Captures, capture: Capture) error{TooMany}!u8 {
-            for (self.items[0..self.count], 0..) |existing, i| {
-                if (existing.index == capture.index and existing.local == capture.local) return @intCast(i);
+            for (self.items[0..self.len], 0..) |existing, i| {
+                if (existing.index == capture.index and existing.kind == capture.kind) return @intCast(i);
             }
-            if (self.count == self.items.len) return error.TooMany;
+            if (self.len == self.items.len) return error.TooMany;
 
-            self.items[self.count] = capture;
-            self.count += 1;
-            return self.count - 1;
+            self.items[self.len] = capture;
+            self.len += 1;
+            return self.len - 1;
+        }
+
+        fn addFrom(self: *Captures, outer: ?*Body, name: Token) error{TooMany}!?Capture {
+            const o = outer orelse return null;
+            const c = try o.capture(name) orelse return null;
+            return .{ .index = try self.add(c), .kind = .upvalue, .mut = c.mut };
         }
     };
 
@@ -138,12 +146,9 @@ pub const Compiler = struct {
         /// isn't a local here or in any function around this one.
         fn capture(self: *Body, name: Token) error{TooMany}!?Capture {
             if (findLocal(self.locals[0..self.local_count], name)) |local| {
-                return .{ .index = local.slot, .local = true, .mut = local.mut };
+                return .{ .index = local.slot, .kind = .local, .mut = local.mut };
             }
-
-            const outer = self.enclosing orelse return null;
-            const c = try outer.capture(name) orelse return null;
-            return .{ .index = try self.captures.add(c), .local = false, .mut = c.mut };
+            return self.captures.addFrom(self.enclosing, name);
         }
     };
 
@@ -159,7 +164,7 @@ pub const Compiler = struct {
         mut: ?Mutability,
         /// The name of each value pushed, bottom first. Sources have none.
         names: [std.math.maxInt(u8)]?Token = undefined,
-        count: u8 = 0,
+        name_count: u8 = 0,
     };
 
     const loop_stop_max = 16;
@@ -247,10 +252,7 @@ pub const Compiler = struct {
 
     /// Returns the upvalue that captures `name` from a function around this one, or null.
     fn resolveUpvalue(self: *Compiler, name: Token) ?Capture {
-        const outer = self.enclosing orelse return null;
-        const c = (outer.capture(name) catch return self.tooManyCaptures(name)) orelse return null;
-        const upvalue = self.captures.add(c) catch return self.tooManyCaptures(name);
-        return .{ .index = upvalue, .local = false, .mut = c.mut };
+        return self.captures.addFrom(self.enclosing, name) catch self.tooManyCaptures(name);
     }
 
     fn tooManyCaptures(self: *Compiler, name: Token) ?Capture {
@@ -319,19 +321,19 @@ pub const Compiler = struct {
             self.expression();
         }
         self.emitOp(.@"return");
-        func.slots = @intCast(self.max_height);
-        func.upvalues = self.captures.count;
+        func.slot_count = @intCast(self.max_height);
+        func.upvalue_count = self.captures.len;
         const captures = self.captures;
 
         self.restoreBody(outer);
         self.patchJump(skip);
-        if (captures.count == 0) return self.emitConstant(.{ .function = ref });
+        if (captures.len == 0) return self.emitConstant(.{ .function = ref });
 
         // A function that captures variables is wrapped in a new closure each time it's evaluated.
         const slot = self.chunk.addConstant(.{ .function = ref }) orelse return;
         self.emitOpWithIndex(.closure, slot);
-        for (captures.items[0..captures.count]) |c| {
-            self.emitByte(@intFromBool(c.local));
+        for (captures.items[0..captures.len]) |c| {
+            self.emitByte(@intFromEnum(c.kind));
             self.emitByte(c.index);
         }
     }
@@ -633,9 +635,9 @@ pub const Compiler = struct {
     /// when `name` is null. Names are bound right away, so later defaults in the pattern can use
     /// earlier names.
     fn bindValue(self: *Compiler, d: *Destructure, name: ?Token) void {
-        if (d.count == d.names.len) return self.errorAtPrevious("too many values in one pattern");
-        d.names[d.count] = name;
-        d.count += 1;
+        if (d.name_count == d.names.len) return self.errorAtPrevious("too many values in one pattern");
+        d.names[d.name_count] = name;
+        d.name_count += 1;
 
         // A local is declared as soon as its value is pushed, and its value stays there.
         if (d.mut != null and self.scope_depth > 0) {
@@ -651,7 +653,7 @@ pub const Compiler = struct {
             return self.defineGlobal(n, mut);
         }
 
-        for (d.names[0 .. d.count - 1]) |earlier| {
+        for (d.names[0 .. d.name_count - 1]) |earlier| {
             const e = earlier orelse continue;
             if (std.mem.eql(u8, e.lexeme, n.lexeme)) {
                 return self.errorAtFmt(n, "'{s}' is assigned twice in one pattern", .{n.lexeme});
@@ -663,7 +665,7 @@ pub const Compiler = struct {
     /// Pops the values the pattern pushed, unless they're locals that stay on the stack.
     fn finishDestructure(self: *Compiler, d: *const Destructure) void {
         if (d.mut != null and self.scope_depth > 0) return;
-        for (0..d.count) |_| self.emitOp(.pop);
+        for (0..d.name_count) |_| self.emitOp(.pop);
     }
 
     fn statement(self: *Compiler) void {
@@ -1382,18 +1384,8 @@ pub const Compiler = struct {
 
     /// Stores the value on top of the stack in the variable `name`.
     fn storeVariable(self: *Compiler, name: Token) void {
-        if (self.resolveLocal(name)) |local| {
-            if (local.mut == .constant) {
-                return self.errorAtFmt(name, "'{s}' is constant and cannot be reassigned", .{name.lexeme});
-            }
-            return self.emitOpByte(.set_local, local.slot);
-        }
-        if (self.resolveUpvalue(name)) |upvalue| {
-            if (upvalue.mut == .constant) {
-                return self.errorAtFmt(name, "'{s}' is constant and cannot be reassigned", .{name.lexeme});
-            }
-            return self.emitOpByte(.set_upvalue, upvalue.index);
-        }
+        if (self.resolveLocal(name)) |local| return self.emitStore(name, local.mut, .set_local, local.slot);
+        if (self.resolveUpvalue(name)) |upvalue| return self.emitStore(name, upvalue.mut, .set_upvalue, upvalue.index);
 
         if (builtins.find(name.lexeme) != null) {
             return self.errorAtFmt(name, "cannot assign to built-in '{s}'", .{name.lexeme});
@@ -1401,6 +1393,12 @@ pub const Compiler = struct {
 
         const global = self.globalSlot(name) orelse return;
         self.emitOpWithIndex(.set_global, global);
+    }
+
+    /// Emits `op` with `operand` to store into the variable `name`, unless it's constant.
+    fn emitStore(self: *Compiler, name: Token, mut: Mutability, op: OpCode, operand: u8) void {
+        if (mut == .constant) return self.errorAtFmt(name, "'{s}' is constant and cannot be reassigned", .{name.lexeme});
+        self.emitOpByte(op, operand);
     }
 
     fn whileExpr(self: *Compiler) void {

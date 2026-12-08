@@ -9,6 +9,7 @@ const functions = @import("functions.zig");
 /// How many arrays and objects deep `equals` and `print` go.
 pub const depth_max = 64;
 
+/// A NokaScript value. Strings, arrays, objects, and functions are refs into HEAP.
 pub const Value = union(enum) {
     boolean: bool,
     nil,
@@ -19,6 +20,7 @@ pub const Value = union(enum) {
     function: heap_mod.Ref,
     // TODO: error
 
+    /// Returns the name of the value's type, as error messages show it.
     pub fn typeName(self: Value) []const u8 {
         return switch (self) {
             .boolean => "boolean",
@@ -88,6 +90,7 @@ pub const Value = union(enum) {
         };
     }
 
+    /// Prints the value for machine `m`, the way `print` shows it to programs.
     pub fn print(self: Value, m: io.Handle, heap: *const heap_mod.Heap) void {
         switch (self) {
             .boolean => |b| io.printf(m, "{}", .{b}),

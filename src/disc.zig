@@ -21,10 +21,14 @@
 /// 0x30        67 6F 74 63 68 61   "1 + 2 * 3"
 const std = @import("std");
 
+/// How many bytes the disc header takes, before the payload.
 pub const header_len = 48;
+/// The most bytes a disc can have, counting the header.
 pub const capacity = 64 * 1024; // 64 KiB
+/// The disc format major version this VM loads.
 pub const format_major = 1;
 
+/// Which part of a cart a header entry points to.
 pub const Section = enum(u3) {
     meta,
     src,
@@ -34,11 +38,13 @@ pub const Section = enum(u3) {
     _,
 };
 
+/// Where a section sits in the payload. A `len` of 0 means the section is absent.
 pub const Entry = struct {
     offset: u16,
     len: u16,
 };
 
+/// A disc header that `parse` has checked.
 pub const Header = struct {
     major: u8,
     minor: u8,
@@ -48,6 +54,7 @@ pub const Header = struct {
     stored_len: u32,
     sections: [8]Entry,
 
+    /// Returns the bytes of section `s` in `disc`, or null if it's absent.
     pub fn section(self: Header, disc: []const u8, s: Section) ?[]const u8 {
         const entry = self.sections[@backingInt(s)];
         if (entry.len == 0) return null;
@@ -56,6 +63,7 @@ pub const Header = struct {
     }
 };
 
+/// Why a disc can't be loaded.
 pub const ParseError = error{
     Truncated,
     BadVoodoo,
@@ -65,6 +73,7 @@ pub const ParseError = error{
     DiscTooLarge,
 };
 
+/// Reads and checks the header of `disc`.
 pub fn parse(disc: []const u8) ParseError!Header {
     if (disc.len < header_len) return ParseError.Truncated;
     if (!std.mem.eql(u8, disc[0x00..0x04], "NOKA")) return ParseError.BadVoodoo;
@@ -101,6 +110,7 @@ pub fn parse(disc: []const u8) ParseError!Header {
     return header;
 }
 
+/// Returns the crash report message for `e`.
 pub fn describe(e: ParseError) []const u8 {
     return switch (e) {
         ParseError.Truncated => "disc truncated",
@@ -116,7 +126,7 @@ pub fn describe(e: ParseError) []const u8 {
 
 const testing = @import("std").testing;
 
-// forge a good disc from a given src
+/// Writes a valid disc holding `src` into `buf`, and returns the part of `buf` it used.
 pub fn forgeDisc(buf: []u8, src: []const u8) []u8 {
     @memset(buf[0..header_len], 0);
     @memcpy(buf[0..4], "NOKA"); // good voodoo

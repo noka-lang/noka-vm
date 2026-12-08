@@ -9,6 +9,7 @@ const heap_mod = @import("heap.zig");
 const Heap = heap_mod.Heap;
 const Ref = heap_mod.Ref;
 
+/// How many slots the interned string index's hash table has.
 pub const table_max = 2048;
 const load_max = table_max * 3 / 4;
 
@@ -19,10 +20,12 @@ const Object = extern struct {
     len: u32,
 };
 
+/// Returns the text of the string at `ref`.
 pub fn bytes(heap: *const Heap, ref: Ref) []const u8 {
     return buffer(heap, ref);
 }
 
+/// Returns the hash of the string at `ref`.
 pub fn hash(heap: *const Heap, ref: Ref) u32 {
     return heap.object(Object, ref).hash;
 }
@@ -83,15 +86,18 @@ pub fn adopt(heap: *Heap, ref: Ref) ?Ref {
     return heap.interned.insert(heap, ref);
 }
 
+/// Returns the interned string with `text`, or null if there isn't one.
 pub fn lookup(heap: *const Heap, text: []const u8) ?Ref {
     return heap.interned.find(heap, text, std.hash.Fnv1a_32.hash(text));
 }
 
+/// The interned strings: a pool of refs, and a hash table of pool positions.
 pub const Index = struct {
     pool: [load_max]Ref = undefined,
     pool_count: usize = 0,
     table: [table_max]?u16 = @splat(null),
 
+    /// Clears every interned string.
     pub fn reset(self: *Index) void {
         self.pool_count = 0;
         self.table = @splat(null);

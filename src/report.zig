@@ -5,12 +5,14 @@
 
 const std = @import("std");
 
+/// How many bytes a report holds.
 pub const size = 1024;
 
-/// Why a machine failed: a panic type (see LANGUAGE.md), a compile error, or a bad disc.
 // TODO: add the rest once something raises them
+/// Why a machine failed: a panic type (see LANGUAGE.md), a compile error, or a bad disc.
 pub const Reason = enum { compile, disc, frozen, index, math, oom, stack_overflow, type, undefined };
 
+/// A failed machine's crash report.
 pub const Report = struct {
     bytes: [size]u8 = undefined,
     len: usize = 0,
@@ -24,6 +26,7 @@ pub const Report = struct {
         self.len = wholeCharacters(self.bytes[0..w.end]);
     }
 
+    /// Returns the report as written.
     pub fn text(self: *const Report) []const u8 {
         return self.bytes[0..self.len];
     }

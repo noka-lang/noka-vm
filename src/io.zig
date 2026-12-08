@@ -23,6 +23,7 @@ const sink = switch (builtin.target.cpu.arch) {
     },
 };
 
+/// Prints `s` for machine `m`.
 pub fn print(m: Handle, s: []const u8) void {
     if (capture_enabled and capturing) {
         if (capture_from == null or capture_from == m) capture_buf.appendSlice(s);
@@ -34,6 +35,8 @@ pub fn print(m: Handle, s: []const u8) void {
 // Single-threaded WASM, so one shared scratch buffer for formatting is fine.
 var fmt_buf: [512]u8 = undefined;
 
+/// Formats `aargs` with `fmt` and prints the result for machine `m`. Prints nothing if the
+/// result is longer than 512 bytes.
 pub fn printf(m: Handle, comptime fmt: []const u8, args: anytype) void {
     const s = std.fmt.bufPrint(&fmt_buf, fmt, args) catch return;
     print(m, s);
@@ -73,10 +76,12 @@ pub fn beginCaptureFrom(m: Handle) void {
     capture_from = m;
 }
 
+/// Returns what's been captured since the last `beginCapture`.
 pub fn captured() []const u8 {
     return capture_buf.bytes[0..capture_buf.len];
 }
 
+/// Stops capturing, prints reach the host again.
 pub fn endCapture() void {
     capturing = false;
 }

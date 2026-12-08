@@ -8,7 +8,9 @@ const Heap = heap_mod.Heap;
 const Ref = heap_mod.Ref;
 const Value = @import("value.zig").Value;
 
+/// Why a number can't index an array. Indexes start at 1 and are whole numbers.
 pub const IndexError = error{ Zero, Fractional };
+/// Why a write to an array fails.
 pub const WriteError = IndexError || error{OutOfRange};
 
 /// Returns how many bytes `alloc` takes for an array of `len` values.

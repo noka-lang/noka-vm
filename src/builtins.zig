@@ -6,6 +6,7 @@
 const std = @import("std");
 const Value = @import("value.zig").Value;
 
+/// A name every program can read without declaring it, and its value.
 pub const Builtin = struct {
     name: []const u8,
     value: Value,
@@ -24,6 +25,7 @@ comptime {
     }
 }
 
+/// Returns the index in common of the built-in called `name`, or null.
 pub fn find(name: []const u8) ?u8 {
     for (common, 0..) |builtin, i| {
         if (std.mem.eql(u8, builtin.name, name)) return @intCast(i);

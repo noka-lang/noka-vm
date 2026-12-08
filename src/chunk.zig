@@ -3,6 +3,7 @@ const Value = @import("value.zig").Value;
 const memory = @import("memory.zig");
 
 // TODO: add remaining opcodes
+/// One bytecode instruction. The order of the tags is their byte encoding.
 pub const OpCode = enum(u8) {
     constant,
     nil,
@@ -75,9 +76,20 @@ pub const OpCode = enum(u8) {
     _,
 };
 
+/// Where a variable a `closure` instruction captures lives. It's the first byte of each capture,
+/// before the variable's index.
+pub const CaptureKind = enum(u8) {
+    upvalue,
+    local,
+};
+
+/// The program's bytecode and constants, in the CODE and CONST regions.
 pub const Chunk = struct {
+    /// How many butes of bytecode fit in CODE.
     pub const code_max = memory.code.size;
+    /// How many constants fit in CONST
     pub const const_max = memory.const_slots;
+    /// The most stack slots one function's code can use at once.
     pub const stack_max = 256;
 
     code: *[code_max]u8,
@@ -86,6 +98,7 @@ pub const Chunk = struct {
     const_count: usize = 0,
     overflow: bool = false,
 
+    /// Appends `byte` to the code, or sets `overflow` if CODE is full.
     pub fn writeByte(self: *Chunk, byte: u8) void {
         if (self.code_count >= code_max) {
             self.overflow = true;
@@ -95,6 +108,7 @@ pub const Chunk = struct {
         self.code_count += 1;
     }
 
+    /// Appends `op` to the code.
     pub fn writeOp(self: *Chunk, op: OpCode) void {
         self.writeByte(@backingInt(op));
     }

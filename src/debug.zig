@@ -81,7 +81,7 @@ pub fn disassembleInstruction(m: io.Handle, heap: *const Heap, chunk: *const Chu
         .shift_right => simpleInstruction(m, "OP_SHIFT_RIGHT", offset),
         .subtract => simpleInstruction(m, "OP_SUBTRACT", offset),
         .true => simpleInstruction(m, "OP_TRUE", offset),
-        else => blk: {
+        _ => blk: {
             io.printf(m, "Unknown opcode {d}\n", .{chunk.code[offset]});
             break :blk offset + 1;
         },
@@ -121,9 +121,9 @@ fn closureInstruction(m: io.Handle, heap: *const Heap, chunk: *const Chunk, offs
     const end = constantInstruction(m, heap, "OP_CLOSURE", chunk, offset);
     const function = chunk.constants[readShort(chunk, offset)].function;
     var at = end;
-    for (0..functions.get(heap, function).upvalues) |_| {
-        const kind = if (chunk.code[at] == 1) "local" else "upvalue";
-        io.printf(m, "{d:0>4}      | {s} {d}\n", .{ at, kind, chunk.code[at + 1] });
+    for (0..functions.get(heap, function).upvalue_count) |_| {
+        const kind: chunk_mod.CaptureKind = @enumFromInt(chunk.code[at]);
+        io.printf(m, "{d:0>4}      | {s} {d}\n", .{ at, @tagName(kind), chunk.code[at + 1] });
         at += 2;
     }
     return at;
