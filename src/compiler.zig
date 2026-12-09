@@ -193,6 +193,8 @@ pub const Compiler = struct {
     }
 
     fn block(self: *Compiler, terminator: TokenType) void {
+        self.hoistFunctions();
+
         var count: usize = 0;
         while (!self.check(terminator) and !self.check(.eof)) {
             if (count > 0) self.emitOp(.pop);
@@ -214,7 +216,11 @@ pub const Compiler = struct {
         }
 
         if (self.isDestructuring()) return self.destructuring();
-        if (self.check(.@"fn") and self.nextIs(.identifier)) return self.functionDeclaration();
+        if (self.check(.@"fn") and self.nextIs(.identifier)) {
+            if (self.scope_depth > 0) return self.functionDeclaration();
+            self.skipStatement();
+            return self.emitOp(.nil);
+        }
 
         self.statement();
     }
@@ -287,6 +293,85 @@ pub const Compiler = struct {
         if (self.scope_depth == 0) self.defineGlobal(name, .mutable) else self.declareLocal(name, .mutable);
 
         self.emitOp(.nil);
+    }
+
+    /// Compiles the named functions the block at `current` declares, before the rest of the block,
+    /// so they can be called from anywhere in it.
+    fn hoistFunctions(self: *Compiler) void {
+        // TODO: hoist inside functions and `do` blocks too.
+        if (self.scope_depth > 0) return;
+
+        const start = self.save();
+        defer self.restore(start);
+
+        while (!self.check(.end) and !self.check(.eof)) {
+            if (self.check(.@"fn") and self.nextIs(.identifier)) self.hoistFunction() else self.skipStatement();
+        }
+    }
+
+    /// Compiles the function declaration at `current` and stores the function in its variable.
+    fn hoistFunction(self: *Compiler) void {
+        self.advance(); // consume `fn`
+        self.advance(); // consume the function name
+        const name = self.previous;
+
+        self.functionBody(name);
+        self.endStatement();
+        self.defineGlobal(name, .mutable);
+    }
+
+    /// Advances past the statement at `current` without compiling it: to the start of the next
+    /// statement, or to the `end` or end of input that closes the block.
+    fn skipStatement(self: *Compiler) void {
+        // How many brackets and `end`-closed blocks the scan is inside.
+        var depth: usize = 0;
+        while (!self.check(.eof)) {
+            const t = self.current.type;
+            if (depth == 0 and t == .end) return;
+            if (depth == 0 and t == .newline) return self.advance();
+
+            switch (t) {
+                .case => {
+                    self.advance();
+                    if (self.caseHasEnd()) depth += 1;
+                    continue;
+                },
+                .do, .@"for", .@"while" => depth += 1,
+                .end => depth -= 1,
+                .@"fn" => {
+                    self.advance();
+                    if (self.check(.identifier)) self.advance();
+                    self.skipBrackets();
+                    // Only a body on its own lines ends with `end`.
+                    if (self.check(.newline)) depth += 1;
+                    continue;
+                },
+                else => {
+                    if (opensBracket(t)) depth += 1;
+                    if (closesBracket(t)) depth -|= 1;
+                },
+            }
+            self.advance();
+        }
+    }
+
+    /// Whether the `case` just before `current` has branches on their own lines, closed by `end`,
+    /// instead of being a one-line `case cond -> body`.
+    fn caseHasEnd(self: *Compiler) bool {
+        const start = self.save();
+        defer self.restore(start);
+
+        var depth: usize = 0;
+        while (!self.check(.eof)) {
+            const t = self.current.type;
+            if (depth == 0 and t == .newline) return true;
+            if (depth == 0 and t == .case_arrow) return false;
+
+            if (opensBracket(t)) depth += 1;
+            if (closesBracket(t)) depth -|= 1;
+            self.advance();
+        }
+        return false;
     }
 
     /// Compiles the parameters and body at `current`, then pushes the function.

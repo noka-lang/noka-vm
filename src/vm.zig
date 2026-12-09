@@ -2018,6 +2018,38 @@ test "functions and calls" {
     try expectOutput("f : nil\nf?()", "nil");
 }
 
+test "a top-level function can be called before its declaration" {
+    try expectOutput("r : greet()\nfn greet() 1\nr", "1");
+    try expectOutput("r : a()\nfn a() b()\nfn b() 2\nr", "2");
+    try expectFailure("r : f()\nx : 1\nfn f() x", .undefined, "undefined variable 'x'");
+}
+
+test "hoisting skips over every kind of statement to find the declarations" {
+    try expectOutput(
+        \\a : case 1
+        \\  1 -> 2
+        \\  _ -> 3
+        \\end
+        \\b : case true -> 4
+        \\g : fn(x)
+        \\  x
+        \\end
+        \\c : while false
+        \\  1
+        \\end
+        \\d : do
+        \\  5
+        \\end
+        \\fn h(y)
+        \\  y
+        \\end
+        \\r : [f(), a, b, g(6), d, h(7)]
+        \\fn f() 1
+        \\r
+    , "[1, 2, 4, 6, 5, 7]");
+    try expectFailure("do\nfn helper(x) x * 2\nend\nhelper(1)", .undefined, "undefined variable 'helper'");
+}
+
 test "missing arguments are nil, extra ones are dropped" {
     try expectOutput("fn f(a, b) [a, b]\n[f(1), f(1, 2, 3)]", "[[1, nil], [1, 2]]");
 }
