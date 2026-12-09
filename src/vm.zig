@@ -335,12 +335,12 @@ const VM = struct {
 
     fn toInt32(self: *VM, n: f64) ?i32 {
         if (@trunc(n) != n) {
-            _ = self.runtimeError(.math, "bitwise expected whole number, got {d}", .{n});
+            _ = self.runtimeError(.math, "bitwise expected whole number, got {d}", .{Value.printable(n)});
             return null;
         }
 
         if (n < std.math.minInt(i32) or n > std.math.maxInt(i32)) {
-            _ = self.runtimeError(.math, "bitwise expected 32-bit number, got {d}", .{n});
+            _ = self.runtimeError(.math, "bitwise expected 32-bit number, got {d}", .{Value.printable(n)});
             return null;
         }
 
@@ -968,7 +968,7 @@ const VM = struct {
     fn indexError(self: *VM, err: arrays.WriteError, array: Ref, index: f64) bool {
         return switch (err) {
             error.Zero => self.runtimeError(.index, "arrays are 1-based, index 0 is invalid", .{}),
-            error.Fractional => self.runtimeError(.index, "array index expected whole number, got {d}", .{index}),
+            error.Fractional => self.runtimeError(.index, "array index expected whole number, got {d}", .{Value.printable(index)}),
             error.OutOfRange => self.runtimeError(.index, "array index {d} is out of range for length {d}", .{ index, arrays.items(&self.machine.heap, array).len }),
         };
     }
@@ -1200,6 +1200,7 @@ test "unary minus" {
     try expectOutput("-5", "-5");
     try expectOutput("--5", "5");
     try expectOutput("-2 * 3", "-6");
+    try expectOutput("-(0 / 0)", "nan");
 }
 
 test "blocks and locals" {
@@ -2886,7 +2887,7 @@ test "using a local before its declaration panics" {
 
 test "a hoisted function sees names a destructuring declaration binds" {
     try expectOutput("fn outer()\nfn f() a + b\n[a, b] : [1, 2]\nf()\nend\nouter()", "3");
-    try expectOutput("fn outer()\nfn f() [a, c, r]\n{a, b: [c] ?? [9], *r} : {a:1, z: 3}\nf()\nend\nouter()", "[1, 9, {z: 3}]");
+    try expectOutput("fn outer()\nfn f() [a, c, r]\n{a, b: [c] ?? [9], *r} : {a: 1, z: 3}\nf()\nend\nouter()", "[1, 9, {z: 3}]");
     try expectOutput("fn outer()\n[a ?? [1, 2], b ?? f(3, 4)] : [nil, 5]\nfn f(x, y) x + y\n[a, b]\nend\nouter()", "[[1, 2], 5]");
     try expectFailure("fn outer()\nr : f()\n[x] : [1]\nfn f() x\nend\nouter()", .undefined, "'x' used before its declaration");
 }

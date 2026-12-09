@@ -93,12 +93,17 @@ pub const Value = union(enum) {
         };
     }
 
+    /// Returns `n` ready for `{d}`. A NaN's sign bit depends on the CPU.
+    pub fn printable(n: f64) f64 {
+        return if (std.math.isNan(n)) std.math.nan(f64) else n;
+    }
+
     /// Prints the value for machine `m`, the way `print` shows it to programs.
     pub fn print(self: Value, m: io.Handle, heap: *const heap_mod.Heap) void {
         switch (self) {
             .boolean => |b| io.printf(m, "{}", .{b}),
             .nil => io.print(m, "nil"),
-            .number => |n| io.printf(m, "{d}", .{n}),
+            .number => |n| io.printf(m, "{d}", .{printable(n)}),
             .string => |s| io.print(m, strings.bytes(heap, s)),
             .array, .object => {
                 var path: Path = .{};
