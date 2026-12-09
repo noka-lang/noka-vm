@@ -331,13 +331,54 @@ pub const Compiler = struct {
         for (self.locals[hidden_start..self.local_count]) |*local| local.hidden = true;
     }
 
-    /// Reserves a slot for the local the statement at `current` declares, if it's a binding.
+    /// Reserves a slot for each local the statement at `current` declares, if it's a binding or
+    /// a destructuring declaration.
     fn reserveDeclaration(self: *Compiler) void {
-        if (!self.check(.identifier)) return;
-        switch (self.tokenAfter().type) {
-            .colon => self.reserveLocal(self.current, .mutable),
-            .pound => self.reserveLocal(self.current, .constant),
-            else => {},
+        if (self.check(.identifier)) {
+            switch (self.tokenAfter().type) {
+                .colon => self.reserveLocal(self.current, .mutable),
+                .pound => self.reserveLocal(self.current, .constant),
+                else => {},
+            }
+            return;
+        }
+        if (!self.isDestructuring()) return;
+
+        const pattern_start = self.save();
+        defer self.restore(pattern_start);
+        self.skipBrackets();
+        const mut: Mutability = switch (self.current.type) {
+            .colon => .mutable,
+            .pound => .constant,
+            else => return,
+        };
+        self.restore(pattern_start);
+        self.reservePattern(mut);
+    }
+
+    /// Reserves a slot for each name the pattern at `current` binds, in the order `pattern`
+    /// binds them.
+    fn reservePattern(self: *Compiler, mut: Mutability) void {
+        var depth: usize = 0;
+        // The bracket depth of the `??` default being skipped, or null.
+        var default_depth: ?usize = null;
+        while (!self.check(.eof)) {
+            const t = self.current.type;
+            if (default_depth) |d| {
+                if (depth == d and (t == .comma or closesBracket(t))) default_depth = null;
+            } else if (t == .question_question) {
+                default_depth = depth;
+            } else if (t == .identifier) {
+                switch (self.tokenAfter().type) {
+                    .comma, .bracket_right, .curly_right, .question_question => self.reserveLocal(self.current, mut),
+                    else => {},
+                }
+            }
+
+            if (opensBracket(t)) depth += 1;
+            if (closesBracket(t)) depth -|= 1;
+            self.advance();
+            if (depth == 0) return;
         }
     }
 

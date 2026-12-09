@@ -2884,6 +2884,51 @@ test "using a local before its declaration panics" {
     try expectFailure("fn outer()\nret f\nx : 1\nfn f() x\nend\nouter()()", .undefined, "'x' used before its declaration");
 }
 
+test "a hoisted function sees names a destructuring declaration binds" {
+    try expectOutput("fn outer()\nfn f() a + b\n[a, b] : [1, 2]\nf()\nend\nouter()", "3");
+    try expectOutput("fn outer()\nfn f() [a, c, r]\n{a, b: [c] ?? [9], *r} : {a:1, z: 3}\nf()\nend\nouter()", "[1, 9, {z: 3}]");
+    try expectOutput("fn outer()\n[a ?? [1, 2], b ?? f(3, 4)] : [nil, 5]\nfn f(x, y) x + y\n[a, b]\nend\nouter()", "[[1, 2], 5]");
+    try expectFailure("fn outer()\nr : f()\n[x] : [1]\nfn f() x\nend\nouter()", .undefined, "'x' used before its declaration");
+}
+
+test "the disassembler shows a reserved local's marker" {
+    const m = noka_machine_new() orelse return error.OutOfMemory;
+    defer noka_machine_free(m);
+    io.beginCapture();
+    defer io.endCapture();
+    try testing.expectEqual(Status.finished, evalIn(m, "fn outer()\nfn f() x\nx : 1\nend"));
+
+    io.beginCapture();
+    debug.disassembleChunk(m, &m.heap, &m.chunk, "outer");
+    try testing.expectEqualStrings(
+        \\== begin outer ==
+        \\0000 OP_JUMP 0 -> 33
+        \\0003 OP_UNDECLARED 0 'f'
+        \\0006 OP_UNDECLARED 1 'x'
+        \\0009 OP_JUMP 9 -> 15
+        \\0012 OP_GET_UPVALUE 0
+        \\0014 OP_RETURN
+        \\0015 OP_CLOSURE 2 '<fn f>'
+        \\0018      | local 2
+        \\0020 OP_SET_LOCAL 1
+        \\0022 OP_POP
+        \\0023 OP_NIL
+        \\0024 OP_POP
+        \\0025 OP_CONSTANT 3 '1'
+        \\0028 OP_SET_LOCAL 2
+        \\0030 OP_POP
+        \\0031 OP_NIL
+        \\0032 OP_RETURN
+        \\0033 OP_CONSTANT 4 '<fn outer>'
+        \\0036 OP_DEFINE_GLOBAL 0
+        \\0039 OP_NIL
+        \\0040 OP_RETURN
+        \\== end outer ==
+        \\
+        \\
+    , io.captured());
+}
+
 test "every pub or export declaration has a doc comment" {
     var src = try std.Io.Dir.cwd().openDir(testing.io, "src", .{ .iterate = true });
     defer src.close(testing.io);
