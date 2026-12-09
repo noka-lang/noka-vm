@@ -839,13 +839,14 @@ const VM = struct {
                     self.push(.{ .function = closure });
                 },
                 .get_upvalue => {
-                    const upvalue = self.currentUpvalues()[self.readByte()];
-                    self.push(self.upvalueVariable(upvalue).*);
+                    const variable = self.declaredUpvalue(self.readByte()) orelse return false;
+                    self.push(variable.*);
                 },
                 .set_upvalue => {
-                    const upvalue = self.currentUpvalues()[self.readByte()];
-                    self.upvalueVariable(upvalue).* = self.peek(0);
+                    const variable = self.declaredUpvalue(self.readByte()) orelse return false;
+                    variable.* = self.peek(0);
                 },
+                .undeclared => self.push(.{ .undeclared = self.readConstant().string }),
                 _ => @panic("unknown opcode"),
             }
         }
@@ -978,6 +979,18 @@ const VM = struct {
 
     fn collectGarbage(self: *VM) void {
         self.machine.collect(self.stack[0..self.sp]);
+    }
+
+    /// Returns the variable of the running closure's upvalue `index`, or null if its declaration
+    /// hasn't run yet.
+    inline fn declaredUpvalue(self: *VM, index: u8) ?*Value {
+        const variable = self.upvalueVariable(self.currentUpvalues()[index]);
+        if (variable.* == .undeclared) {
+            _ = self.runtimeError(.undefined, "'{s}' used before its declaration", .{strings.bytes(&self.machine.heap, variable.undeclared)});
+            return null;
+        }
+
+        return variable;
     }
 
     /// Returns the global in `slot`, or null.
@@ -2824,6 +2837,51 @@ test "the disassembler shows each variable a closure captures" {
         \\
         \\
     , io.captured());
+}
+
+test "a local function can be called before its declaration" {
+    try expectOutput("fn outer()\nr : helper(1)\nfn helper(x) x + 1\nr\nend\nouter()", "2");
+    try expectOutput("do\nr : helper(5)\nfn helper(x) x * 2\nr\nend", "10");
+    try expectOutput("fn outer()\nfn fact(n)\ncase\nn <= 1 -> 1\n_ -> n * fact(n - 1)\nend\nend\nfact(5)\nend\nouter()", "120");
+    try expectOutput(
+        \\fn outer()
+        \\  fn isEven(n)
+        \\    case
+        \\      n == 0 -> true
+        \\      _ -> isOdd(n - 1)
+        \\    end
+        \\  end
+        \\  fn isOdd(n)
+        \\    case
+        \\      n == 0 -> false
+        \\      _ -> isEven(n - 1)
+        \\    end
+        \\  end
+        \\  [isEven(10), isOdd(7)]
+        \\end
+        \\outer()
+    , "[true, true]");
+}
+
+test "a hoisted function sees the block's locals once their declarations run" {
+    try expectOutput("fn outer()\nx : 1\nfn f() x\nf()\nend\nouter()", "1");
+    try expectOutput("fn outer()\nfn f() x\nx : 1\nf()\nend\nouter()", "1");
+    try expectOutput("fn outer()\nfn set() x = 5\nx : 1\nset()\nx\nend\nouter()", "5");
+    try expectOutput("fs : [nil, nil]\ni : 0\nwhile i < 2\ni = i + 1\nj : i\nfn f() j\nfs[i] = f\nend\n[fs[1](), fs[2]()]", "[1, 2]");
+    try expectFailure("fn outer()\nk # 1\nfn f() k = 2\nend", .compile, "at 'k': 'k' is constant and cannot be reassigned");
+}
+
+test "a local is hidden from the rest of the block until its declaration" {
+    try expectOutput("fn outer()\nx : 1\ndo\na : x\nx : 2\nfn f() x\n[a, f()]\nend\nend\nouter()", "[1, 2]");
+    try expectFailure("fn outer()\ng : fn() x\nx : 1\nfn h() 0\ng()\nend\nouter()", .undefined, "undefined variable 'x'");
+    try expectFailure("fn outer()\nf : 1\nfn f() 2\nend", .compile, "at 'f': 'f' has already been declared");
+    try expectFailure("fn outer(x)\nx : 1\nfn g() 0\nend", .compile, "at 'x': 'x' has already been declared");
+}
+
+test "using a local before its declaration panics" {
+    try expectFailure("fn outer()\nr : f()\nx : 1\nfn f() x\nend\nouter()", .undefined, "'x' used before its declaration");
+    try expectFailure("fn outer()\nf()\nx : 1\nfn f() x = 2\nend\nouter()", .undefined, "'x' used before its declaration");
+    try expectFailure("fn outer()\nret f\nx : 1\nfn f() x\nend\nouter()()", .undefined, "'x' used before its declaration");
 }
 
 test "every pub or export declaration has a doc comment" {

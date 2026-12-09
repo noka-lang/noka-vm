@@ -18,6 +18,7 @@ pub const Value = union(enum) {
     array: heap_mod.Ref,
     object: heap_mod.Ref,
     function: heap_mod.Ref,
+    undeclared: heap_mod.Ref,
     // TODO: error
 
     /// Returns the name of the value's type, as error messages show it.
@@ -30,6 +31,7 @@ pub const Value = union(enum) {
             .array => "array",
             .object => "object",
             .function => "function",
+            .undeclared => "undeclared",
             // TODO: error
         };
     }
@@ -78,6 +80,7 @@ pub const Value = union(enum) {
                 return true;
             },
             .function => self.function == b.function,
+            .undeclared => self.undeclared == b.undeclared,
             // TODO: error
         };
     }
@@ -106,6 +109,7 @@ pub const Value = union(enum) {
                 if (name == heap_mod.none) return io.print(m, "<fn>");
                 io.printf(m, "<fn {s}>", .{strings.bytes(heap, name)});
             },
+            .undeclared => |name| io.printf(m, "<undeclared {s}>", .{strings.bytes(heap, name)}),
             // TODO: error
         }
     }

@@ -89,6 +89,9 @@ pub const Compiler = struct {
         slot: u8,
         depth: u8,
         mut: Mutability,
+        /// Whether only the functions its block hoists can see it, because its declaration
+        /// hasn't been compiled yet.
+        hidden: bool = false,
     };
 
     /// How a closure finds one variable it captures: a local of the function it's made in, or an
@@ -217,7 +220,6 @@ pub const Compiler = struct {
 
         if (self.isDestructuring()) return self.destructuring();
         if (self.check(.@"fn") and self.nextIs(.identifier)) {
-            if (self.scope_depth > 0) return self.functionDeclaration();
             self.skipStatement();
             return self.emitOp(.nil);
         }
@@ -225,6 +227,8 @@ pub const Compiler = struct {
         self.statement();
     }
 
+    /// Declares the value on top of the stack as the local `name`. If the block reserved a slot
+    /// for `name`, the value moves there.
     fn declareLocal(self: *Compiler, name: Token, mut: Mutability) void {
         if (self.had_error) return;
 
@@ -232,10 +236,17 @@ pub const Compiler = struct {
         // shadowing vars from an outer scope is ok
         var i = self.local_count;
         while (i > 0 and self.locals[i - 1].depth == self.scope_depth) : (i -= 1) {
-            if (std.mem.eql(u8, self.locals[i - 1].name.lexeme, name.lexeme)) {
-                self.errorAtFmt(name, "'{s}' has already been declared", .{name.lexeme});
+            const local = &self.locals[i - 1];
+            if (!std.mem.eql(u8, local.name.lexeme, name.lexeme)) continue;
+
+            if (local.hidden) {
+                self.emitOpByte(.set_local, local.slot);
+                self.emitOp(.pop);
+                local.hidden = false;
                 return;
             }
+            self.errorAtFmt(name, "'{s}' has already been declared", .{name.lexeme});
+            return;
         }
 
         if (self.local_count == std.math.maxInt(u8)) {
@@ -283,30 +294,59 @@ pub const Compiler = struct {
         self.emitOp(.nil);
     }
 
-    fn functionDeclaration(self: *Compiler) void {
-        self.advance(); // consume `fn`
-        self.advance(); // consume the function name
-        const name = self.previous;
-
-        self.functionBody(name);
-        self.endStatement();
-        if (self.scope_depth == 0) self.defineGlobal(name, .mutable) else self.declareLocal(name, .mutable);
-
-        self.emitOp(.nil);
-    }
-
     /// Compiles the named functions the block at `current` declares, before the rest of the block,
     /// so they can be called from anywhere in it.
+    /// Inside a function or `do` block, the functions can capture any local the block declares,
+    /// even ones declared after them. So every local the block declares gets its slot first,
+    /// holding a marker until its declaration runs.
     fn hoistFunctions(self: *Compiler) void {
-        // TODO: hoist inside functions and `do` blocks too.
-        if (self.scope_depth > 0) return;
-
         const start = self.save();
         defer self.restore(start);
 
+        // The functions get the first slots. Code can see them from the start of the block.
+        var found = false;
+        while (!self.check(.end) and !self.check(.eof)) {
+            if (self.check(.@"fn") and self.nextIs(.identifier)) {
+                found = true;
+                if (self.scope_depth > 0) self.reserveLocal(self.tokenAfter(), .mutable);
+            }
+            self.skipStatement();
+        }
+        if (!found) return;
+
+        // The other locals get the next slots, and stay hidden until their declarations.
+        const hidden_start = self.local_count;
+        if (self.scope_depth > 0) {
+            self.restore(start);
+            while (!self.check(.end) and !self.check(.eof)) {
+                self.reserveDeclaration();
+                self.skipStatement();
+            }
+        }
+
+        self.restore(start);
         while (!self.check(.end) and !self.check(.eof)) {
             if (self.check(.@"fn") and self.nextIs(.identifier)) self.hoistFunction() else self.skipStatement();
         }
+        for (self.locals[hidden_start..self.local_count]) |*local| local.hidden = true;
+    }
+
+    /// Reserves a slot for the local the statement at `current` declares, if it's a binding.
+    fn reserveDeclaration(self: *Compiler) void {
+        if (!self.check(.identifier)) return;
+        switch (self.tokenAfter().type) {
+            .colon => self.reserveLocal(self.current, .mutable),
+            .pound => self.reserveLocal(self.current, .constant),
+            else => {},
+        }
+    }
+
+    /// Reserves a slot for the local `name` before its declaration runs.
+    fn reserveLocal(self: *Compiler, name: Token, mut: Mutability) void {
+        const ref = self.internName(name) orelse return;
+        const slot = self.chunk.addConstant(.{ .string = ref }) orelse return;
+        self.emitOpWithIndex(.undeclared, slot);
+        self.declareLocal(name, mut);
     }
 
     /// Compiles the function declaration at `current` and stores the function in its variable.
@@ -317,7 +357,9 @@ pub const Compiler = struct {
 
         self.functionBody(name);
         self.endStatement();
-        self.defineGlobal(name, .mutable);
+        if (self.scope_depth == 0) return self.defineGlobal(name, .mutable);
+        self.storeVariable(name);
+        self.emitOp(.pop);
     }
 
     /// Advances past the statement at `current` without compiling it: to the start of the next
@@ -1618,10 +1660,15 @@ pub const Compiler = struct {
 
     /// Whether the token after `current` is a `t`.
     fn nextIs(self: *Compiler, t: TokenType) bool {
+        return self.tokenAfter().type == t;
+    }
+
+    /// Returns the token after `current`.
+    fn tokenAfter(self: *Compiler) Token {
         const start = self.save();
         defer self.restore(start);
         self.advance();
-        return self.check(t);
+        return self.current;
     }
 
     /// Advances past the bracket that opens at `current` and everything up to its match.
@@ -1750,6 +1797,7 @@ fn findLocal(locals: []const Compiler.Local, name: Token) ?Compiler.Local {
     var i = locals.len;
     while (i > 0) {
         i -= 1;
+        if (locals[i].hidden) continue;
         if (std.mem.eql(u8, locals[i].name.lexeme, name.lexeme)) return locals[i];
     }
 
@@ -1776,7 +1824,7 @@ fn closesBracket(t: TokenType) bool {
 
 fn stackEffect(op: OpCode) i8 {
     return switch (op) {
-        .array, .closure, .constant, .false, .get_builtin, .get_global, .get_local, .get_upvalue, .nil, .object, .true => 1, // push one
+        .array, .closure, .constant, .false, .get_builtin, .get_global, .get_local, .get_upvalue, .nil, .object, .true, .undeclared => 1, // push one
         .array_spread, .define_const, .define_global, .pop, .print, .@"return" => -1, // pop one
         .add, .band, .bor, .bxor, .divide, .equal, .exponent, .get_index, .greater, .in, .less, .modulo, .multiply, .set_field, .shift_left, .shift_right, .subtract => -1, // pop two, push one
         .array_rest, .bnot, .get_field, .negate, .not => 0, // pop one, push one

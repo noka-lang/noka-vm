@@ -73,6 +73,7 @@ pub const OpCode = enum(u8) {
     get_upvalue,
     set_upvalue,
     @"return",
+    undeclared,
     _,
 };
 

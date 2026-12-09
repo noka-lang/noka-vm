@@ -81,6 +81,7 @@ pub fn disassembleInstruction(m: io.Handle, heap: *const Heap, chunk: *const Chu
         .shift_right => simpleInstruction(m, "OP_SHIFT_RIGHT", offset),
         .subtract => simpleInstruction(m, "OP_SUBTRACT", offset),
         .true => simpleInstruction(m, "OP_TRUE", offset),
+        .undeclared => constantInstruction(m, heap, "OP_UNDECLARED", chunk, offset),
         _ => blk: {
             io.printf(m, "Unknown opcode {d}\n", .{chunk.code[offset]});
             break :blk offset + 1;
